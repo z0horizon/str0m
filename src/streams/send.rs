@@ -15,7 +15,7 @@ use crate::media::MediaKind;
 use crate::pacer::QueuePriority;
 use crate::pacer::QueueSnapshot;
 use crate::pacer::QueueState;
-use crate::packet::Vp8Patch;
+use crate::packet::{PayloadPatch, Vp8Patch};
 use crate::rtp_::MidRid;
 use crate::rtp_::{Bitrate, Descriptions, Extension, ExtensionMap, ExtensionValues, Frequency};
 use crate::rtp_::{MAX_BLANK_PADDING_PAYLOAD_SIZE, Sdes, SdesType};
@@ -202,6 +202,7 @@ pub struct RtpWrite {
     csrc_count: usize,
     csrc: [u32; 15],
     vp8_patch: Option<Vp8Patch>,
+    payload_patch: Option<PayloadPatch>,
 }
 
 impl RtpWrite {
@@ -307,6 +308,7 @@ impl RtpWrite {
             csrc_count: 0,
             csrc: [0; 15],
             vp8_patch: None,
+            payload_patch: None,
         }
     }
 
@@ -349,6 +351,12 @@ impl RtpWrite {
     /// constructing this write command.
     pub fn vp8_patch(mut self, patch: Vp8Patch) -> Self {
         self.vp8_patch = Some(patch);
+        self
+    }
+
+    /// Apply a codec-agnostic byte replacement patch during RTP serialization.
+    pub fn payload_patch(mut self, patch: PayloadPatch) -> Self {
+        self.payload_patch = Some(patch);
         self
     }
 }
@@ -505,6 +513,7 @@ impl StreamTx {
             csrc_count,
             csrc,
             vp8_patch,
+            payload_patch,
         } = rtp;
 
         let first_call = self.rtp_and_wallclock.is_none();
@@ -540,6 +549,7 @@ impl StreamTx {
             header,
             payload,
             vp8_patch,
+            payload_patch,
             nackable,
             // The overall idea for str0m is to only drive time forward from handle_input. If we
             // used a "now" argument to write_rtp(), we effectively get a second point that also need
@@ -746,6 +756,9 @@ impl StreamTx {
                     patch.copy_to(pkt.payload.as_ref(), &mut body_out[..body_len]);
                 } else {
                     body_out[..body_len].copy_from_slice(pkt.payload.as_ref());
+                }
+                if let Some(patch) = pkt.payload_patch.as_ref() {
+                    patch.apply(&mut body_out[..body_len]);
                 }
 
                 // media packets are sent unpadded: the SRTP ciphers handle
