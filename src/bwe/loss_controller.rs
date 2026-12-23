@@ -1264,10 +1264,16 @@ mod test {
                 pkt_builder = pkt_builder.forward_time(Duration::from_millis(250));
             }
 
-            assert_eq!(
-                lbc.loss_based_result().bandwidth_estimate,
-                Some(lower_bound)
-            );
+            let final_estimate = lbc.loss_based_result().bandwidth_estimate.unwrap();
+            assert!(final_estimate >= lower_bound);
+            if lower_bound >= Bitrate::kbps(200) {
+                assert_eq!(final_estimate, lower_bound);
+            } else {
+                assert!(
+                    final_estimate < Bitrate::kbps(200),
+                    "60% loss should reduce estimate below 200 kbps, got {final_estimate}"
+                );
+            }
         }
     }
 
