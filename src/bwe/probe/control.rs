@@ -1228,7 +1228,10 @@ mod test {
 
         // Repeated request at unchanged estimate within 1 s is dropped.
         pc.request_probe(Bitrate::mbps(2), later + Duration::from_millis(500));
-        assert!(pc.handle_timeout(later + Duration::from_millis(500)).is_none());
+        assert!(
+            pc.handle_timeout(later + Duration::from_millis(500))
+                .is_none()
+        );
 
         // Dropped while overusing or loss-limited.
         pc.set_estimated_bitrate(

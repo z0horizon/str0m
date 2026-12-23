@@ -354,7 +354,6 @@ impl<'a> SdpApi<'a> {
         track_id: Option<String>,
         simulcast: Option<crate::media::Simulcast>,
     ) -> Mid {
-
         // https://www.rfc-editor.org/rfc/rfc8830
         // msid-id = 1*64token-char
         fn is_token_char(c: &char) -> bool {
@@ -2800,5 +2799,37 @@ mod test {
             u32::MAX,
             "a=max-message-size larger than u32::MAX should be treated as unbounded"
         );
+    }
+
+    #[test]
+    fn add_media_with_mid_preserves_caller_mid() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut rtc = Rtc::new(now);
+        let mid = Mid::new();
+        let mut changes = rtc.sdp_api();
+        let returned = changes.add_media_with_mid(
+            mid,
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(returned, mid);
+        let (offer, _pending) = changes.apply().unwrap();
+        assert!(offer.to_sdp_string().contains(&format!("a=mid:{mid}")));
+    }
+
+    #[test]
+    #[should_panic(expected = "already in use")]
+    fn add_media_with_mid_rejects_duplicate_mid_in_same_offer() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut rtc = Rtc::new(now);
+        let mid = Mid::new();
+        let mut changes = rtc.sdp_api();
+        changes.add_media_with_mid(mid, MediaKind::Video, Direction::SendOnly, None, None, None);
+        changes.add_media_with_mid(mid, MediaKind::Audio, Direction::SendOnly, None, None, None);
     }
 }

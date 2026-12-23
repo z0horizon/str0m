@@ -2057,7 +2057,8 @@ mod test {
         let receipt = stream
             .poll_packet(now, &exts, None, codecs.params(), &mut buf)
             .expect("packet emitted");
-        let wire_payload = &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size];
+        let wire_payload =
+            &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size];
         assert_eq!(wire_payload, &[0x88, 0xaa, 0xbb, 0x03, 0x04]);
         assert_eq!(&original[..], &[0x88, 0x01, 0x02, 0x03, 0x04]);
     }
@@ -2099,7 +2100,8 @@ mod test {
         let receipt = stream
             .poll_packet(now, &exts, None, codecs.params(), &mut buf)
             .expect("resend packet emitted");
-        let rtx_body = &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size];
+        let rtx_body =
+            &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size];
         assert_eq!(&rtx_body[..2], &10u16.to_be_bytes());
         assert_eq!(&rtx_body[2..], &[0x88, 0xaa, 0xbb, 0x03, 0x04]);
     }
@@ -2163,7 +2165,11 @@ mod test {
 
         let mut limiter = RetransmissionLimiter::new();
         limiter.set_max_rate(Some(Bitrate::bps(3_200)));
-        stream.handle_nack_limited([NackEntry { pid: 3, blp: 0b11 }].into_iter(), now, &mut limiter);
+        stream.handle_nack_limited(
+            [NackEntry { pid: 3, blp: 0b11 }].into_iter(),
+            now,
+            &mut limiter,
+        );
         let order: Vec<u64> = stream.resends.iter().map(|r| *r.seq_no).collect();
         assert_eq!(order, vec![5, 3]);
     }

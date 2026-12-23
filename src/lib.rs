@@ -791,7 +791,9 @@ pub mod rtp {
     pub mod dependency_descriptor;
     /// Video Layers Allocation RTP Header Extension
     pub mod vla;
-    pub use crate::rtp_::{AbsCaptureTime, Chromaticity, ExtensionValues, HdrMetadata, InlineExtValue};
+    pub use crate::rtp_::{
+        AbsCaptureTime, Chromaticity, ExtensionValues, HdrMetadata, InlineExtValue,
+    };
     pub use crate::rtp_::{Extension, ExtensionMap, ExtensionSerializer};
     pub use crate::rtp_::{UserExtensionValues, VideoColorSpace};
 
