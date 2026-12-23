@@ -83,6 +83,10 @@ pub struct RtpPacket {
     /// Resent ahead of other resends and within the session's whole retransmission budget
     /// when NACKed (`RtpWrite::essential`), e.g. a keyframe a receiver is waiting for.
     pub(crate) essential: bool,
+
+    /// Frozen wire-format RTP header bytes for non-RTX resends so retransmission emits
+    /// bit-identical AEAD Associated Data even if negotiated extension forms change (RFC 7714 §8.4).
+    pub(crate) sealed_header: Option<Box<[u8]>>,
 }
 
 /// Event when an encoded stream is considered paused/unpaused.
@@ -120,6 +124,7 @@ impl RtpPacket {
             payload_patch: None,
             nackable: false,
             essential: false,
+            sealed_header: None,
             last_sender_info: None,
             timestamp: already_happened(),
         }

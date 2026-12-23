@@ -156,6 +156,9 @@ impl ProbeControl {
         if self.desired_bitrate.is_none() && v.is_zero() {
             return;
         }
+        if self.desired_bitrate == Some(v) {
+            return;
+        }
         self.desired_bitrate = Some(v);
         self.request_immediate();
     }
@@ -288,7 +291,7 @@ impl ProbeControl {
         self.prev_estimate = Some(estimate);
 
         // Update timeout based on current state.
-        self.next_timeout = self.compute_next_timeout(now);
+        self.next_timeout = self.compute_next_timeout(now, desired, estimate);
 
         if !self.pending.is_empty() {
             self.request_immediate();
@@ -321,9 +324,9 @@ impl ProbeControl {
         let p1 = estimate * self.config.first_exponential_probe_scale;
         let p2 = estimate * self.config.second_exponential_probe_scale;
 
-        self.queue_probe(p1, ProbeKind::Initial, desired, now);
-        self.queue_probe(p2, ProbeKind::Initial, desired, now);
-        true
+        let q1 = self.queue_probe(p1, ProbeKind::Initial, desired, now);
+        let q2 = self.queue_probe(p2, ProbeKind::Initial, desired, now);
+        q1 || q2
     }
 
     fn maybe_exponential(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
@@ -560,29 +563,43 @@ impl ProbeControl {
             return false;
         }
 
-        // Probe at 85% of pre-drop bitrate.
+        // Probe at 85% of pre-drop bitrate, matching libwebrtc `ProbeController::RequestProbe`
+        // (`min_expected_probe_result > estimated_bitrate_`).
         let target = drop.bitrate_before * PROBE_FRACTION_AFTER_DROP;
-        self.queue_probe(target, ProbeKind::LargeDrop, desired, now);
-        self.last_drop_probe = Some(now);
+        let min_expected = target * (1.0 - PROBE_UNCERTAINTY);
+        if min_expected <= estimate {
+            self.large_drop = None;
+            return false;
+        }
+        let queued = self.queue_probe(target, ProbeKind::LargeDrop, desired, now);
+        if queued {
+            self.last_drop_probe = Some(now);
+        }
 
         self.large_drop = None;
-        true
+        queued
     }
 
-    fn queue_probe(&mut self, bitrate: Bitrate, kind: ProbeKind, desired: Bitrate, now: Instant) {
+    fn queue_probe(
+        &mut self,
+        bitrate: Bitrate,
+        kind: ProbeKind,
+        desired: Bitrate,
+        now: Instant,
+    ) -> bool {
         // Cap at 2× desired bitrate.
         let max = desired * MAX_PROBE_BITRATE_FACTOR;
         let bitrate = bitrate.min(max);
 
         // No probe at too small values.
         if bitrate < Bitrate::kbps(5) {
-            return;
+            return false;
         }
 
-        // A probe below the current estimate would pace outgoing packets below the already
-        // estimated capacity (except LargeDrop, which intentionally probes below pre-drop).
-        if kind != ProbeKind::LargeDrop && self.last_estimate.is_some_and(|est| bitrate <= est) {
-            return;
+        // A probe at or below the current estimate would pace outgoing packets below
+        // already-measured capacity and can pull the estimate downward.
+        if self.last_estimate.is_some_and(|est| bitrate <= est) {
+            return false;
         }
 
         let cluster_id = self.next_cluster_id.inc();
@@ -607,37 +624,62 @@ impl ProbeControl {
             further: probe_further_threshold,
             was_estimate: self.last_estimate,
         });
+        true
     }
 
-    fn compute_next_timeout(&mut self, now: Instant) -> Instant {
+    fn compute_next_timeout(
+        &mut self,
+        now: Instant,
+        desired: Bitrate,
+        estimate: Bitrate,
+    ) -> Instant {
+        let can_exceed_estimate = desired * MAX_PROBE_BITRATE_FACTOR > estimate;
+
         // Exponential probing: wait for probe result before re-probing at same estimate.
         // This handles the case where we sent a probe but haven't received updated estimate yet.
         if let Some(last) = &self.last_probe {
-            if matches!(last.kind, ProbeKind::Initial | ProbeKind::Exponential) {
-                if self.scheduled_exponential.is_none() {
-                    self.scheduled_exponential = Some(now + MAX_WAITING_TIME_FOR_PROBING_RESULT);
+            if matches!(last.kind, ProbeKind::Initial | ProbeKind::Exponential)
+                && can_exceed_estimate
+            {
+                if self.scheduled_exponential.is_none_or(|t| t <= now) {
+                    let due = last.when + MAX_WAITING_TIME_FOR_PROBING_RESULT;
+                    self.scheduled_exponential = Some(if due > now {
+                        due
+                    } else {
+                        now + MAX_WAITING_TIME_FOR_PROBING_RESULT
+                    });
                 }
                 return self.scheduled_exponential.unwrap();
             }
         }
+        self.scheduled_exponential = None;
 
         // ALR periodic probing
         if self.in_alr() {
-            if self.scheduled_periodic_alr.is_none() {
-                self.scheduled_periodic_alr = Some(now + MIN_TIME_BETWEEN_ALR_PROBES);
+            if !can_exceed_estimate {
+                self.scheduled_periodic_alr = None;
+                return not_happening();
+            }
+            if self.scheduled_periodic_alr.is_none_or(|t| t <= now) {
+                let due = self
+                    .last_when()
+                    .map(|t| t + MIN_TIME_BETWEEN_ALR_PROBES)
+                    .filter(|&t| t > now)
+                    .unwrap_or(now + MIN_TIME_BETWEEN_ALR_PROBES);
+                self.scheduled_periodic_alr = Some(due);
             }
             return self.scheduled_periodic_alr.unwrap();
         }
 
-        // Stagnant probing (only when not in ALR)
-        if !self.in_alr() {
-            if self.scheduled_stagnant.is_none() {
-                self.scheduled_stagnant = Some(now + MIN_TIME_BETWEEN_STAGNANT_PROBES);
-            }
-            return self.scheduled_stagnant.unwrap();
+        // Stagnant probing (only when not in ALR and demand is unmet)
+        if desired <= estimate {
+            self.scheduled_stagnant = None;
+            return not_happening();
         }
-
-        not_happening()
+        if self.scheduled_stagnant.is_none_or(|t| t <= now) {
+            self.scheduled_stagnant = Some(now + MIN_TIME_BETWEEN_STAGNANT_PROBES);
+        }
+        self.scheduled_stagnant.unwrap()
     }
 
     fn can_probe(&self, estimate: Bitrate) -> bool {
@@ -1216,6 +1258,59 @@ mod test {
         // immediately chain an exponential follow-up probe (`probe_further = false`).
         pc.set_estimated_bitrate(Bitrate::mbps(4), BandwidthLimitedCause::DelayBasedLimited);
         assert!(pc.handle_timeout(now + Duration::from_secs(4)).is_none());
+    }
+
+    #[test]
+    fn no_timeout_spin_when_estimate_reaches_max_probe_in_alr() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+
+        pc.set_desired_bitrate(Bitrate::mbps(1));
+        pc.set_estimated_bitrate(Bitrate::mbps(2), BandwidthLimitedCause::DelayBasedLimited);
+        assert!(pc.handle_timeout(now).is_none());
+        assert!(pc.poll_timeout() > now);
+
+        pc.set_alr_start_time(now + Duration::from_secs(1));
+        assert!(pc.handle_timeout(now + Duration::from_secs(1)).is_none());
+        assert!(
+            pc.poll_timeout() > now + Duration::from_secs(1),
+            "must not spin when estimate >= 2 * desired in ALR"
+        );
+
+        let later = now + Duration::from_secs(6);
+        assert!(pc.handle_timeout(later).is_none());
+        assert!(
+            pc.poll_timeout() > later,
+            "expired periodic ALR timer must not cause a CPU spin loop"
+        );
+
+        // Raising desired above estimate / 2 wakes probing immediately.
+        pc.set_desired_bitrate(Bitrate::mbps(3));
+        assert!(pc.poll_timeout() <= later);
+        assert!(pc.handle_timeout(later).is_some());
+    }
+
+    #[test]
+    fn large_drop_skipped_when_estimate_already_near_target() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+
+        pc.set_desired_bitrate(Bitrate::mbps(5));
+        pc.set_estimated_bitrate(Bitrate::mbps(5), BandwidthLimitedCause::DelayBasedLimited);
+        while pc.handle_timeout(now).is_some() {}
+        assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
+
+        pc.set_alr_start_time(now + Duration::from_secs(2));
+        // Drop to 3 Mbps (< 0.66 * 5 Mbps = 3.3 Mbps) arms large_drop (target 4.25 Mbps),
+        // then estimate recovers to 4.1 Mbps (>= 4.25 * 0.95 = 4.0375 Mbps) before polling.
+        pc.set_estimated_bitrate(Bitrate::mbps(3), BandwidthLimitedCause::DelayBasedLimited);
+        pc.set_estimated_bitrate(
+            Bitrate::kbps(4100),
+            BandwidthLimitedCause::DelayBasedLimited,
+        );
+        assert!(pc.handle_timeout(now + Duration::from_secs(3)).is_none());
     }
 
     #[test]

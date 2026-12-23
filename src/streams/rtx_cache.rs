@@ -108,6 +108,7 @@ mod test {
             last_sender_info: None,
             nackable: true,
             essential: false,
+            sealed_header: None,
         }
     }
 

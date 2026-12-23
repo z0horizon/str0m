@@ -568,6 +568,7 @@ impl StreamTx {
             payload_patch,
             nackable,
             essential,
+            sealed_header: None,
             // The overall idea for str0m is to only drive time forward from handle_input. If we
             // used a "now" argument to write_rtp(), we effectively get a second point that also need
             // to move time forward _for all of Rtc_ – that's too complicated.
@@ -765,7 +766,20 @@ impl StreamTx {
         // `header.header_len + payload_size` is written below.
         buf.resize(DATAGRAM_MAX_PACKET_SIZE, 0);
 
-        let header_len = header.write_to(buf, exts);
+        let header_len = if is_sealed_resend {
+            if let Some(sealed) = next.pkt.sealed_header.as_deref() {
+                buf[..sealed.len()].copy_from_slice(sealed);
+                sealed.len()
+            } else {
+                header.write_to(buf, exts)
+            }
+        } else {
+            let len = header.write_to(buf, exts);
+            if next.kind == NextPacketKind::Regular && ssrc_rtx.is_none() && next.pkt.nackable {
+                next.pkt.sealed_header = Some(buf[..len].into());
+            }
+            len
+        };
         assert!(header_len % 4 == 0, "RTP header must be multiple of 4");
         header.header_len = header_len;
 
@@ -1180,7 +1194,7 @@ impl StreamTx {
                 payload_size: cached.packet.payload.len(),
             };
             if essential {
-                self.resends.push_front(resend);
+                self.resends.push_essential(resend);
             } else {
                 self.resends.push_back(resend);
             }
@@ -1518,12 +1532,16 @@ struct Resend {
 
 /// The queue of scheduled resends, with a count of queued resends per sequence number.
 ///
+/// Essential resends drain FIFO ahead of ordinary resends so multi-packet keyframes
+/// retransmit in ascending sequence order.
+///
 /// `handle_nack` checks, for every sequence number a NACK asks for, whether a resend of it is
 /// queued already. Walking the queue for that made one RTCP datagram full of NACKs cost
 /// quadratic time in the number of requested packets when the RTX cache is large.
 #[derive(Debug, Default)]
 struct Resends {
-    queue: VecDeque<Resend>,
+    essential: VecDeque<Resend>,
+    ordinary: VecDeque<Resend>,
     queued: HashMap<SeqNo, usize>,
 }
 
@@ -1532,18 +1550,21 @@ impl Resends {
         self.queued.contains_key(&seq_no)
     }
 
-    fn push_front(&mut self, resend: Resend) {
+    fn push_essential(&mut self, resend: Resend) {
         *self.queued.entry(resend.seq_no).or_insert(0) += 1;
-        self.queue.push_front(resend);
+        self.essential.push_back(resend);
     }
 
     fn push_back(&mut self, resend: Resend) {
         *self.queued.entry(resend.seq_no).or_insert(0) += 1;
-        self.queue.push_back(resend);
+        self.ordinary.push_back(resend);
     }
 
     fn pop_front(&mut self) -> Option<Resend> {
-        let resend = self.queue.pop_front()?;
+        let resend = self
+            .essential
+            .pop_front()
+            .or_else(|| self.ordinary.pop_front())?;
         if let Entry::Occupied(mut count) = self.queued.entry(resend.seq_no) {
             *count.get_mut() -= 1;
             if *count.get() == 0 {
@@ -1554,21 +1575,22 @@ impl Resends {
     }
 
     fn clear(&mut self) {
-        self.queue.clear();
+        self.essential.clear();
+        self.ordinary.clear();
         self.queued.clear();
     }
 
     fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.essential.is_empty() && self.ordinary.is_empty()
     }
 
-    fn iter(&self) -> std::collections::vec_deque::Iter<'_, Resend> {
-        self.queue.iter()
+    fn iter(&self) -> impl Iterator<Item = &Resend> {
+        self.essential.iter().chain(self.ordinary.iter())
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.queue.len()
+        self.essential.len() + self.ordinary.len()
     }
 }
 
@@ -1577,7 +1599,11 @@ impl std::ops::Index<usize> for Resends {
     type Output = Resend;
 
     fn index(&self, index: usize) -> &Resend {
-        &self.queue[index]
+        if index < self.essential.len() {
+            &self.essential[index]
+        } else {
+            &self.ordinary[index - self.essential.len()]
+        }
     }
 }
 
@@ -2048,6 +2074,7 @@ mod test {
             last_sender_info: None,
             nackable: true,
             essential: false,
+            sealed_header: None,
         }
     }
 
@@ -2159,9 +2186,19 @@ mod test {
         assert_eq!(twcc, 8);
 
         let later = now + Duration::from_millis(50);
+        // Even if the active ExtensionMap switches to TwoByte form before retransmission,
+        // the sealed wire header must stay bit-identical (RFC 7714 §8.4).
+        let mut exts_two_byte = ExtensionMap::standard();
+        exts_two_byte.set(20, crate::rtp_::Extension::AbsoluteSendTime);
         stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), later);
         let receipt = stream
-            .poll_packet(later, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .poll_packet(
+                later,
+                &exts_two_byte,
+                Some(&mut twcc),
+                codecs.params(),
+                &mut buf,
+            )
             .expect("resend packet emitted");
         let resend_wire = &buf[..receipt.header.header_len + receipt.payload_size];
         assert_eq!(receipt.header.ssrc, 42.into());
@@ -2208,6 +2245,33 @@ mod test {
         );
         let order: Vec<u64> = stream.resends.iter().map(|r| *r.seq_no).collect();
         assert_eq!(order, vec![5, 3]);
+    }
+
+    #[test]
+    fn multiple_essential_resends_drain_in_ascending_order_ahead_of_ordinary() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        for seq in 10..=15 {
+            let mut pkt = fork_cached_packet(seq, now);
+            pkt.essential = matches!(seq, 11 | 13 | 14);
+            stream.rtx_cache.cache_sent_packet(pkt, now);
+        }
+        stream.handle_nack(
+            [NackEntry {
+                pid: 10,
+                blp: 0b11111,
+            }]
+            .into_iter(),
+            now,
+        );
+        let order: Vec<u64> = stream.resends.iter().map(|r| *r.seq_no).collect();
+        assert_eq!(order, vec![11, 13, 14, 10, 12, 15]);
     }
 
     #[test]

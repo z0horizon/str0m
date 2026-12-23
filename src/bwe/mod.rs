@@ -554,6 +554,7 @@ impl SendSideBandwidthEstimator {
     }
 
     pub fn request_probe(&mut self, target: Bitrate, desired: Bitrate, now: Instant) {
+        self.propagate_estimate();
         self.probe_control.set_desired_bitrate(desired);
         self.probe_control.request_probe(target, now);
     }
@@ -899,31 +900,47 @@ mod test {
             }
             bwe.update(records.iter(), base + Duration::from_millis(220));
         }
-        // Drop acked rate well below `bandwidth_estimate / rampup_factor` while staying
-        // loss-limited so `LossController::padding_rate()` returns `Some(...)`.
-        for batch in 0..4u64 {
-            let base = now + Duration::from_millis(2_000 + batch * 120);
+        // Clear loss at moderate throughput (~720 kbps) so LossController exits HOLD and
+        // transitions `Decreasing -> Increasing` while staying below the 2 Mbps delay estimate.
+        for batch in 0..8u64 {
+            let base = now + Duration::from_millis(2_000 + batch * 300);
             let mut records = Vec::new();
-            for i in 0..6u64 {
-                let send_t = base + Duration::from_millis(i * 20);
+            for i in 0..20u64 {
+                let send_t = base + Duration::from_millis(i * 10);
                 let recv_t = send_t + Duration::from_millis(20);
                 records.push(TwccSendRecord::test_new(
                     TwccPacketId::new(seq),
                     send_t,
-                    100,
+                    900,
                     recv_t,
                     Some(recv_t),
                 ));
                 seq += 1;
             }
-            bwe.update(records.iter(), base + Duration::from_millis(120));
+            bwe.update(records.iter(), base + Duration::from_millis(220));
         }
+        // Now drop acked throughput below `estimate / rampup_factor` while staying in
+        // `Increasing` (within one observation window) so `loss_padding_rate()` activates.
+        let mut quiet = Vec::new();
+        for i in 0..10u64 {
+            let send_t = now + Duration::from_millis(4_500 + i * 20);
+            let recv_t = send_t + Duration::from_millis(20);
+            quiet.push(TwccSendRecord::test_new(
+                TwccPacketId::new(seq),
+                send_t,
+                100,
+                recv_t,
+                Some(recv_t),
+            ));
+            seq += 1;
+        }
+        bwe.update(quiet.iter(), now + Duration::from_millis(4_720));
         assert!(
             bwe.loss_padding_rate().is_some(),
-            "precondition: loss padding must be active before RTT backoff"
+            "precondition: loss padding must be active in Increasing state before RTT backoff"
         );
 
-        let silent_start = now + Duration::from_secs(3);
+        let silent_start = now + Duration::from_secs(5);
         bwe.on_twcc_packet_sent(silent_start);
         bwe.on_twcc_packet_sent(silent_start + Duration::from_secs(4));
         bwe.handle_timeout(silent_start + Duration::from_secs(4), false);

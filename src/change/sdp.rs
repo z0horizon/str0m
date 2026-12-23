@@ -1764,8 +1764,8 @@ impl fmt::Debug for SdpPendingOffer {
 impl Changes {
     fn has_mid(&self, mid: Mid) -> bool {
         self.0.iter().any(|c| match c {
-            Change::AddMedia(v) => v.mid == mid,
-            Change::AddApp(v) => *v == mid,
+            Change::AddMedia(v) => *v.mid == *mid,
+            Change::AddApp(v) => **v == *mid,
             Change::AddChannel(_) | Change::Direction(_, _) | Change::IceRestart(_, _) => false,
         })
     }
@@ -2894,6 +2894,30 @@ mod test {
 
         offerer.sdp_api().add_media_with_mid(
             mid,
+            MediaKind::Audio,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or already in use")]
+    fn add_media_with_mid_rejects_whitespace_aliased_mid() {
+        crate::init_crypto_default();
+        let mut rtc = Rtc::new(Instant::now());
+        let mut changes = rtc.sdp_api();
+        changes.add_media_with_mid(
+            Mid::from("m0001"),
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+        changes.add_media_with_mid(
+            Mid::from_array(*b" m0001          "),
             MediaKind::Audio,
             Direction::SendOnly,
             None,

@@ -8,7 +8,7 @@ use crate::rtp_::Bitrate;
 /// libwebrtc `kRetransmitWindowSizeMs`.
 const WINDOW: Duration = Duration::from_millis(500);
 
-/// Share of the estimate retransmissions may use (libwebrtc kProtectionOverheadRateThreshold).
+/// Conservative share of the estimate ordinary retransmissions may use over [`WINDOW`].
 const MAX_SHARE: f64 = 0.5;
 
 /// Caps retransmitted bytes per session at half the current send-side estimate over a 500 ms window,
@@ -45,7 +45,9 @@ impl RetransmissionLimiter {
         if let Some(max_rate) = self.max_rate {
             let share = if essential { 1.0 } else { MAX_SHARE };
             let budget = (max_rate.as_f64() * share * WINDOW.as_secs_f64() / 8.0) as usize;
-            if self.sent_bytes + bytes > budget {
+            // Match libwebrtc `RateLimiter::TryUseRate` empty-window exemption so a single
+            // packet is never permanently starved on ultra-low bitrate estimates.
+            if self.sent_bytes > 0 && self.sent_bytes + bytes > budget {
                 return false;
             }
         }
@@ -90,6 +92,17 @@ mod test {
         assert!(l.try_use(30_000, now, false));
         assert!(!l.try_use(2_000, now + Duration::from_millis(100), false));
         assert!(l.try_use(1_000, now + Duration::from_millis(100), false));
+    }
+
+    #[test]
+    fn empty_window_allows_one_packet_even_below_budget() {
+        let now = Instant::now();
+        let mut l = RetransmissionLimiter::new();
+        // 10 kbps over 500 ms -> ordinary budget 312 B, essential budget 625 B (< 1200 B).
+        l.set_max_rate(Some(Bitrate::kbps(10)));
+        assert!(l.try_use(1_200, now, false));
+        assert!(!l.try_use(1_200, now + Duration::from_millis(100), false));
+        assert!(l.try_use(1_200, now + WINDOW, false));
     }
 
     #[test]

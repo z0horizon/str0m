@@ -232,6 +232,7 @@ mod test {
             last_sender_info: None,
             nackable: true,
             essential: false,
+            sealed_header: None,
         });
 
         assert!(queue.peek().is_none());
@@ -270,6 +271,7 @@ mod test {
             last_sender_info: None,
             nackable: true,
             essential: false,
+            sealed_header: None,
         });
 
         queue.handle_timeout(start);
@@ -310,6 +312,7 @@ mod test {
             last_sender_info: None,
             nackable: true,
             essential: false,
+            sealed_header: None,
         });
         queue.push(RtpPacket {
             seq_no: 1.into(),
@@ -322,6 +325,7 @@ mod test {
             last_sender_info: None,
             nackable: true,
             essential: false,
+            sealed_header: None,
         });
         queue.push(RtpPacket {
             seq_no: 2.into(),
@@ -334,6 +338,7 @@ mod test {
             last_sender_info: None,
             nackable: true,
             essential: false,
+            sealed_header: None,
         });
 
         assert!(

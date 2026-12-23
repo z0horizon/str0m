@@ -38,8 +38,8 @@ pub struct DelayController {
 
     /// The next time we should poll.
     next_timeout: Instant,
-    /// The last time we ingested a TWCC report.
-    last_twcc_report: Instant,
+    /// The last time we ingested a non-empty TWCC report.
+    last_twcc_report: Option<Instant>,
 }
 
 impl DelayController {
@@ -52,7 +52,7 @@ impl DelayController {
             smoothed_rtt: MovingAverage::new(RTT_SMOOTHING_FACTOR),
             max_rtt_history: VecDeque::default(),
             next_timeout: already_happened(),
-            last_twcc_report: already_happened(),
+            last_twcc_report: None,
         }
     }
 
@@ -107,7 +107,9 @@ impl DelayController {
             self.get_smoothed_rtt(),
             now,
         );
-        self.last_twcc_report = now;
+        if !acked.is_empty() || probe_bitrate.is_some() {
+            self.last_twcc_report = Some(now);
+        }
 
         self.last_estimate
     }
@@ -234,22 +236,26 @@ impl DelayController {
     }
 
     fn stream_timed_out(&self, now: Instant) -> bool {
-        now.duration_since(self.last_twcc_report) > STREAM_TIMEOUT
+        self.last_twcc_report
+            .is_some_and(|last| now.saturating_duration_since(last) > STREAM_TIMEOUT)
     }
 
     fn reset_delay_detector(&mut self) {
         self.arrival_group_accumulator = ArrivalGroupAccumulator::default();
         self.trendline_estimator = TrendlineEstimator::new(20);
+        self.last_twcc_report = None;
     }
 
     /// Whether the current trendline hypothesis is valid i.e. not too old.
     fn trendline_hypothesis_valid(&self, now: Instant) -> bool {
-        now.duration_since(self.last_twcc_report)
-            <= self
-                .get_smoothed_rtt()
-                .map(|rtt| (rtt * 2).max(UPDATE_INTERVAL))
-                .unwrap_or(MAX_TWCC_GAP)
-                .min(UPDATE_INTERVAL * 2)
+        self.last_twcc_report.is_some_and(|last| {
+            now.saturating_duration_since(last)
+                <= self
+                    .get_smoothed_rtt()
+                    .map(|rtt| (rtt * 2).max(UPDATE_INTERVAL))
+                    .unwrap_or(MAX_TWCC_GAP)
+                    .min(UPDATE_INTERVAL * 2)
+        })
     }
 }
 

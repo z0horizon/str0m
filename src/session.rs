@@ -1418,7 +1418,7 @@ impl Session {
     }
 
     pub fn has_mid(&self, mid: Mid) -> bool {
-        self.medias.iter().any(|m| m.mid() == mid) || self.app.is_some_and(|app| app.mid == mid)
+        self.medias.iter().any(|m| *m.mid() == *mid) || self.app.is_some_and(|app| *app.mid == *mid)
     }
 
     fn regular_feedback_at(&self) -> Option<Instant> {

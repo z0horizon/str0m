@@ -18,11 +18,9 @@ use super::time::{TimeDelta, Timestamp};
 /// Estimation of an assumed Bernoulli distribution. This allows it to distinguish congestion
 /// induced loss from this inherent loss.
 ///
-/// The controller integrates with ALR (Application Limited Region) detection and link capacity
-/// tracking. When in ALR, it uses proven link capacity from successful ALR probes as an upper
-/// bound on estimates, preventing overestimation in application-limited scenarios. When
-/// transitioning into or out of ALR, the controller resets its observation window to avoid
-/// mixing traffic patterns from different network utilization regimes.
+/// The controller integrates with ALR (Application Limited Region) detection: when
+/// transitioning into or out of ALR, it resets its observation window to avoid mixing
+/// traffic patterns from different network utilization regimes.
 ///
 /// The estimate is bounded by the output of the delay-based estimator, meaning this controller
 /// can only reduce estimates (acting as a safety cap), not increase them.
@@ -435,10 +433,12 @@ impl LossController {
     /// the acked rate is what holds it: a sender below its estimate, as an SFU sending whole
     /// layers is, would otherwise keep it there. Just enough for the next rise to clear the
     /// estimate by 10%, leaving the link headroom rather than filling it.
+    /// Padding rate to break an acked-rate ceiling during loss recovery. Matches libwebrtc's
+    /// `kIncreaseUsingPadding`: active only in `Increasing` (never during `Decreasing` or HOLD).
     pub fn padding_rate(&self) -> Option<Bitrate> {
         const CLEARANCE: f64 = 1.1;
         let factor = self.rampup_factor();
-        let blocked = self.is_bandwidth_limited_due_to_loss()
+        let blocked = self.state == LossControllerState::Increasing
             && self.acknowledged_bitrate.is_valid()
             && self.bandwidth_estimate.is_valid()
             && self.acknowledged_bitrate * factor < self.bandwidth_estimate;
@@ -1893,10 +1893,16 @@ mod test {
     #[test]
     fn pads_only_while_the_acked_rate_holds_a_loss_limited_estimate() {
         let mut lbc = LossController::new();
-        lbc.state = LossControllerState::Decreasing;
         lbc.bandwidth_estimate = Bitrate::kbps(1_275);
         lbc.last_hold_info.rate = Bitrate::kbps(1_200);
         lbc.set_acknowledged_bitrate(Bitrate::kbps(959));
+
+        // Never inject padding during active loss / HOLD (`Decreasing`).
+        lbc.state = LossControllerState::Decreasing;
+        assert_eq!(lbc.padding_rate(), None);
+
+        // Pad while recovering (`Increasing`) and acked_bitrate * rampup_factor < estimate.
+        lbc.state = LossControllerState::Increasing;
         assert_eq!(
             lbc.padding_rate().map(|b| b.as_u64()),
             Some(1_275_000 * 11 / 12)
