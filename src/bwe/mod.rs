@@ -947,4 +947,104 @@ mod test {
         assert!(bwe.bwe.rtt_backoff.target.is_some());
         assert_eq!(bwe.loss_padding_rate(), None);
     }
+
+    #[test]
+    fn probe_result_emits_only_when_probe_raises_estimate() {
+        let now = Instant::now();
+        let mut bwe = Bwe::new(Bitrate::kbps(500));
+        bwe.handle_timeout(now, false);
+        assert_eq!(bwe.poll_estimate(true), Some(Bitrate::kbps(500)));
+
+        // Raising probe (~1.6 Mbps): must emit `poll_probe_result()` and reset the smoother so
+        // smoothed polling sees the jump immediately rather than averaging with 500 kbps.
+        let c1 = TwccClusterId::from(1u64);
+        bwe.start_probe(
+            ProbeClusterConfig::new(c1, Bitrate::mbps(2), super::probe::ProbeKind::Initial),
+            now + Duration::from_millis(100),
+        );
+        let mut raise_records = Vec::new();
+        for i in 0..8u64 {
+            let send_t = now + Duration::from_millis(100 + i * 6);
+            let recv_t = send_t + Duration::from_millis(10);
+            raise_records.push(TwccSendRecord::test_new(
+                TwccPacketId::with_cluster(i + 1, c1),
+                send_t,
+                1_200,
+                recv_t,
+                Some(recv_t),
+            ));
+        }
+        bwe.update(raise_records.iter(), now + Duration::from_millis(160));
+        let raised = bwe
+            .poll_probe_result()
+            .expect("raising probe must emit ProbeResult");
+        assert!(raised > Bitrate::kbps(1_000), "got {raised}");
+        assert_eq!(bwe.poll_estimate(true), Some(raised));
+        assert_eq!(bwe.poll_probe_result(), None);
+
+        // Lowering probe (~320 kbps < raised): must NOT emit `ProbeResult`.
+        let c2 = TwccClusterId::from(2u64);
+        bwe.start_probe(
+            ProbeClusterConfig::new(c2, Bitrate::kbps(400), super::probe::ProbeKind::PeriodicAlr),
+            now + Duration::from_millis(500),
+        );
+        let mut lower_records = Vec::new();
+        for i in 0..8u64 {
+            let send_t = now + Duration::from_millis(500 + i * 30);
+            let recv_t = send_t + Duration::from_millis(10);
+            lower_records.push(TwccSendRecord::test_new(
+                TwccPacketId::with_cluster(100 + i, c2),
+                send_t,
+                1_200,
+                recv_t,
+                Some(recv_t),
+            ));
+        }
+        bwe.update(lower_records.iter(), now + Duration::from_millis(800));
+        assert_eq!(
+            bwe.poll_probe_result(),
+            None,
+            "lowering probe must not emit ProbeResult"
+        );
+    }
+
+    #[test]
+    fn request_probe_blocked_by_fresh_overuse_during_startup_phase() {
+        let now = Instant::now();
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::kbps(500));
+        bwe.probe_control.enable(true);
+        bwe.probe_control.set_desired_bitrate(Bitrate::mbps(3));
+        while bwe.probe_control.handle_timeout(now).is_some() {}
+
+        // Within the 2 s STARTUP_PHASE (0% loss), drive DelayController into overuse via
+        // `update()` (which returns early before loss control). `request_probe()` must still
+        // propagate the fresh overuse cause and refuse to queue a probe into congestion.
+        let mut seq = 1u64;
+        for batch in 0..4u64 {
+            let base = now + Duration::from_millis(100 + batch * 150);
+            let mut records = Vec::new();
+            for i in 0..10u64 {
+                let idx = batch * 10 + i;
+                let send_t = base + Duration::from_millis(i * 15);
+                let recv_t = send_t + Duration::from_millis(20 + idx * 10);
+                records.push(TwccSendRecord::test_new(
+                    TwccPacketId::new(seq),
+                    send_t,
+                    1_200,
+                    recv_t,
+                    Some(recv_t),
+                ));
+                seq += 1;
+            }
+            bwe.update(records.iter(), base + Duration::from_millis(200));
+        }
+        assert!(bwe.is_overusing(), "precondition: must be overusing");
+
+        let at = now + Duration::from_millis(900);
+        bwe.request_probe(Bitrate::mbps(2), Bitrate::mbps(3), at);
+        assert!(
+            bwe.probe_control.handle_timeout(at).is_none(),
+            "request_probe during startup overuse must not queue a probe"
+        );
+    }
 }

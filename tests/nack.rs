@@ -786,3 +786,172 @@ pub fn rtx_recovery_does_not_change_primary_jitter() -> Result<(), RtcError> {
     );
     Ok(())
 }
+
+#[test]
+fn non_rtx_audio_nack_resends_identical_srtp_and_decrypts_cleanly() -> Result<(), RtcError> {
+    init_crypto_default();
+    let start = Instant::now();
+    let l_rtc = Rtc::builder()
+        .set_rtp_mode(true)
+        .set_send_buffer_audio(256)
+        .build(start);
+    let r_rtc = Rtc::builder().set_rtp_mode(true).build(start);
+    let (mut l, mut r) = connect_l_r_with_rtc(l_rtc, r_rtc);
+    let mid = "aud".into();
+    let ssrc = 77.into();
+    l.direct_api().declare_media(mid, MediaKind::Audio);
+    l.direct_api().declare_stream_tx(ssrc, None, mid, None);
+    r.direct_api().declare_media(mid, MediaKind::Audio);
+    r.direct_api()
+        .expect_stream_rx(ssrc, None, mid, None)
+        .suppress_nack(false);
+    let pt = l.params_opus().pt();
+    let now = l.last.max(r.last);
+    l.last = now;
+    r.last = now;
+
+    // Warm up stream so receiver tracks sequence numbers cleanly.
+    for seq in 1..20u64 {
+        let now = l.last;
+        l.direct_api().stream_tx(&ssrc).unwrap().write_rtp(
+            RtpWrite::new(
+                pt,
+                seq.into(),
+                seq as u32 * 960,
+                now,
+                [0xf8, seq as u8, 0xaa],
+            )
+            .nackable(true),
+        );
+        progress(&mut l, &mut r)?;
+    }
+
+    // Send packet 20, capture its exact encrypted SRTP wire bytes, and drop it before delivery.
+    let missing_seq = 20u64;
+    let missing_payload = [0xf8, 0x20, 0xde, 0xad];
+    let t0 = l.last;
+    l.direct_api().stream_tx(&ssrc).unwrap().write_rtp(
+        RtpWrite::new(
+            pt,
+            missing_seq.into(),
+            missing_seq as u32 * 960,
+            t0,
+            missing_payload,
+        )
+        .nackable(true),
+    );
+    l.handle_input(Input::Timeout(t0 + Duration::from_millis(1)))?;
+    let mut first_srtp: Option<Vec<u8>> = None;
+    loop {
+        match l.poll_output()? {
+            Output::Transmit(tx) => {
+                // Keep the SRTP datagram (RFC 7983: first byte 128..=191, PT != 200..=204 RTCP).
+                let is_rtp = tx.contents.len() >= 12
+                    && (tx.contents[0] & 0xc0) == 0x80
+                    && !(200..=204).contains(&tx.contents[1]);
+                if is_rtp && first_srtp.is_none() {
+                    first_srtp = Some(tx.contents.to_vec());
+                }
+            }
+            Output::Timeout(_) => break,
+            Output::Event(_) => {}
+        }
+    }
+    let first_srtp = first_srtp.expect("initial encrypted SRTP packet 20 must be emitted");
+    l.last = t0 + Duration::from_millis(20);
+    r.last = l.last;
+
+    // Send packets 21..=25 manually so we intercept the retransmitted SRTP datagram for seq 20
+    // on the wire without `progress()` consuming it first.
+    for seq in 21..=25u64 {
+        let now = l.last;
+        l.direct_api().stream_tx(&ssrc).unwrap().write_rtp(
+            RtpWrite::new(
+                pt,
+                seq.into(),
+                seq as u32 * 960,
+                now,
+                [0xf8, seq as u8, 0xbb],
+            )
+            .nackable(true),
+        );
+        l.last += Duration::from_millis(20);
+        r.last = l.last;
+    }
+
+    // Drive l <-> r manually, capturing the retransmitted SRTP packet whose RTP seq == 20.
+    let mut resend_srtp: Option<Vec<u8>> = None;
+    let deadline = l.last + Duration::from_secs(2);
+    let seq20_be = (missing_seq as u16).to_be_bytes();
+    while resend_srtp.is_none() && l.last < deadline {
+        let now = l.last + Duration::from_millis(10);
+        l.last = now;
+        r.last = now;
+        l.handle_input(Input::Timeout(now))?;
+        loop {
+            match l.poll_output()? {
+                Output::Transmit(tx) => {
+                    let is_seq20_rtp = tx.contents.len() >= 12
+                        && (tx.contents[0] & 0xc0) == 0x80
+                        && !(200..=204).contains(&tx.contents[1])
+                        && tx.contents[2..4] == seq20_be;
+                    if is_seq20_rtp {
+                        resend_srtp = Some(tx.contents.to_vec());
+                    }
+                    let recv = Receive {
+                        proto: tx.proto,
+                        source: tx.source,
+                        destination: tx.destination,
+                        contents: (&*tx.contents).try_into()?,
+                    };
+                    r.handle_input(Input::Receive(now, recv))?;
+                }
+                Output::Timeout(_) => break,
+                Output::Event(e) => l.events.push((now, e)),
+            }
+        }
+        r.handle_input(Input::Timeout(now))?;
+        loop {
+            match r.poll_output()? {
+                Output::Transmit(tx) => {
+                    let recv = Receive {
+                        proto: tx.proto,
+                        source: tx.source,
+                        destination: tx.destination,
+                        contents: (&*tx.contents).try_into()?,
+                    };
+                    l.handle_input(Input::Receive(now, recv))?;
+                }
+                Output::Timeout(_) => break,
+                Output::Event(e) => r.events.push((now, e)),
+            }
+        }
+    }
+    // Drain any events produced on `r` by the final delivered resend packet.
+    let drain_at = r.last + Duration::from_millis(1);
+    r.handle_input(Input::Timeout(drain_at))?;
+    loop {
+        match r.poll_output()? {
+            Output::Timeout(_) => break,
+            Output::Transmit(_) => {}
+            Output::Event(e) => r.events.push((drain_at, e)),
+        }
+    }
+
+    let resend_srtp = resend_srtp.expect("sender must retransmit NACKed non-RTX audio packet");
+    assert_eq!(
+        resend_srtp, first_srtp,
+        "non-RTX audio NACK resend must produce bit-identical SRTP bytes (RFC 7714 §8.4)"
+    );
+    assert!(
+        r.events.iter().any(|(_, e)| matches!(
+            e,
+            Event::RtpPacket(p)
+                if p.header.ssrc == ssrc
+                    && p.header.sequence_number == missing_seq as u16
+                    && p.payload.as_ref() == missing_payload
+        )),
+        "receiver must decrypt and deliver the retransmitted non-RTX audio packet"
+    );
+    Ok(())
+}
