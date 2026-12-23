@@ -37,6 +37,7 @@ pub struct ProbeClusterConfig {
     min_probe_delta: Duration,
 
     /// The kind of probe this is.
+    #[cfg_attr(not(any(test, feature = "_internal_test_exports")), allow(dead_code))]
     kind: ProbeKind,
 }
 
@@ -54,6 +55,7 @@ pub enum ProbeKind {
 }
 
 impl ProbeKind {
+    #[cfg(any(test, feature = "_internal_test_exports"))]
     pub(crate) fn is_alr(&self) -> bool {
         matches!(
             self,
@@ -99,6 +101,7 @@ impl ProbeClusterConfig {
     }
 
     /// Check if this probe was created during ALR.
+    #[cfg(any(test, feature = "_internal_test_exports"))]
     pub fn is_alr_probe(&self) -> bool {
         self.kind.is_alr()
     }

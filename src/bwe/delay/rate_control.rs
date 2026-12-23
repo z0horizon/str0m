@@ -208,6 +208,12 @@ impl RateControl {
     /// In ALR the observed rate is the idle application rate, not link capacity, so the proven
     /// floor is kept fresh to bound the overuse that the step out of ALR causes.
     pub fn set_in_alr(&mut self, in_alr: bool, now: Instant) {
+        if self
+            .episode_floor
+            .is_some_and(|bound| bound.lifted && !bound.in_episode)
+        {
+            self.episode_floor = None;
+        }
         if in_alr {
             if !self.in_alr && self.last_probe.is_none() && self.episode_floor.is_none() {
                 self.last_probe = Some((self.estimated_bitrate, now));

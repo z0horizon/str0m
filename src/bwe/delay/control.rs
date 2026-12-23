@@ -13,6 +13,9 @@ const MAX_RTT_HISTORY_WINDOW: usize = 32;
 const UPDATE_INTERVAL: Duration = Duration::from_millis(25);
 /// The maximum time we keep updating our estimate without receiving a TWCC report.
 const MAX_TWCC_GAP: Duration = Duration::from_millis(500);
+/// Matches libwebrtc `kStreamTimeOut`: silence past this resets the arrival-group and trendline
+/// detectors so stale pre-silence delay history cannot trigger overuse when traffic resumes.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(2);
 /// RFC 6298: Exponentially Weighted Moving Average smoothing factor for RTT (alpha = 1/8)
 const RTT_SMOOTHING_FACTOR: f64 = 0.125;
 
@@ -61,6 +64,10 @@ impl DelayController {
         probe_bitrate: Option<Bitrate>,
         now: Instant,
     ) -> Option<Bitrate> {
+        if self.stream_timed_out(now) {
+            self.reset_delay_detector();
+        }
+
         let mut max_rtt = None;
 
         for acked_packet in acked {
@@ -112,6 +119,10 @@ impl DelayController {
     pub fn handle_timeout(&mut self, acked_bitrate: Option<Bitrate>, now: Instant) {
         if now < self.next_timeout {
             return;
+        }
+
+        if self.stream_timed_out(now) {
+            self.reset_delay_detector();
         }
 
         if !self.trendline_hypothesis_valid(now) {
@@ -222,6 +233,15 @@ impl DelayController {
         self.next_timeout = now + UPDATE_INTERVAL;
     }
 
+    fn stream_timed_out(&self, now: Instant) -> bool {
+        now.duration_since(self.last_twcc_report) > STREAM_TIMEOUT
+    }
+
+    fn reset_delay_detector(&mut self) {
+        self.arrival_group_accumulator = ArrivalGroupAccumulator::default();
+        self.trendline_estimator = TrendlineEstimator::new(20);
+    }
+
     /// Whether the current trendline hypothesis is valid i.e. not too old.
     fn trendline_hypothesis_valid(&self, now: Instant) -> bool {
         now.duration_since(self.last_twcc_report)
@@ -318,5 +338,89 @@ mod tests {
         assert!(!c.trendline_hypothesis_valid(late));
         c.handle_timeout(None, late);
         assert_eq!(c.poll_timeout(), late + UPDATE_INTERVAL);
+    }
+
+    #[test]
+    fn stale_overuse_expires_after_feedback_silence() {
+        use crate::rtp_::DataSize;
+
+        let now = Instant::now();
+        let mut c = DelayController::new(Bitrate::kbps(500));
+        let mut t_send = now;
+        let mut t_recv = now;
+        // Feed growing arrival delays across arrival groups to drive trendline into Overuse.
+        for i in 0..40u64 {
+            t_send += Duration::from_millis(20);
+            t_recv += Duration::from_millis(30);
+            let pkt = AckedPacket {
+                seq_no: i.into(),
+                size: DataSize::bytes(1200),
+                local_send_time: t_send,
+                remote_recv_time: t_recv,
+                local_recv_time: t_recv + Duration::from_millis(20),
+            };
+            c.update(
+                &[pkt],
+                Some(Bitrate::kbps(500)),
+                None,
+                t_recv + Duration::from_millis(20),
+            );
+        }
+        assert!(c.is_overusing(), "setup must reach Overuse");
+
+        // After > 2s silence (libwebrtc kStreamTimeOut), the delay detector resets cleanly.
+        let after_silence = t_recv + Duration::from_millis(2_100);
+        c.handle_timeout(Some(Bitrate::kbps(100)), after_silence);
+        assert!(
+            !c.is_overusing(),
+            "stale Overuse must reset after stream timeout"
+        );
+
+        // An update without a new delay observation must not re-fire the cleared Overuse.
+        let before = c.last_estimate().unwrap();
+        c.update(&[], Some(Bitrate::kbps(80)), None, after_silence);
+        assert!(!c.is_overusing());
+        assert!(c.last_estimate().unwrap() >= before);
+    }
+
+    #[test]
+    fn overuse_persists_across_100ms_twcc_intervals_and_short_bufferbloat() {
+        use crate::rtp_::DataSize;
+
+        let now = Instant::now();
+        let mut c = DelayController::new(Bitrate::kbps(500));
+        let mut t_send = now;
+        let mut t_recv = now;
+        for i in 0..40u64 {
+            t_send += Duration::from_millis(20);
+            t_recv += Duration::from_millis(30);
+            let pkt = AckedPacket {
+                seq_no: i.into(),
+                size: DataSize::bytes(1200),
+                local_send_time: t_send,
+                remote_recv_time: t_recv,
+                local_recv_time: t_recv + Duration::from_millis(20),
+            };
+            c.update(
+                &[pkt],
+                Some(Bitrate::kbps(500)),
+                None,
+                t_recv + Duration::from_millis(20),
+            );
+        }
+        assert!(c.is_overusing());
+
+        // Normal 100 ms TWCC cadence and sub-2s bufferbloat spikes must not clear active Overuse.
+        let last_twcc = t_recv + Duration::from_millis(20);
+        for ms in [25, 50, 75, 100, 600, 1500] {
+            c.handle_timeout(
+                Some(Bitrate::kbps(500)),
+                last_twcc + Duration::from_millis(ms),
+            );
+            assert!(
+                c.is_overusing(),
+                "Overuse must not reset during a {ms} ms gap (< 2s kStreamTimeOut)"
+            );
+        }
     }
 }

@@ -279,7 +279,7 @@ impl ProbeControl {
             || self.maybe_exponential(now, desired, estimate)
             || self.maybe_allocation(now, desired, prev_desired, estimate)
             || self.maybe_large_drop(now, desired, estimate)
-            || self.maybe_periodic_alr(now, desired)
+            || self.maybe_periodic_alr(now, desired, estimate)
             || self.maybe_stagnant(now, desired, estimate);
 
         self.update_estimate_change(now, estimate);
@@ -409,7 +409,7 @@ impl ProbeControl {
         true
     }
 
-    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate) -> bool {
+    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
         // Don't interfere with initial probing phase.
         if self.is_during_initial(now) {
             return false;
@@ -425,10 +425,10 @@ impl ProbeControl {
             return false;
         }
 
-        // Periodic ALR probe at 2× desired (capped by queue_probe to 2× desired anyway).
-        // Using desired rather than estimate allows discovering higher capacity when
-        // the app wants more bandwidth than currently estimated.
-        let target = desired * self.config.further_exponential_probe_scale;
+        // Matches libwebrtc `ProbeController::Process`: periodic ALR probes step at
+        // `alr_probe_scale * estimated_bitrate_` (2x estimate, capped by `queue_probe` at 2x desired).
+        // If capacity exceeds the step, `maybe_exponential` continues doubling.
+        let target = estimate * self.config.further_exponential_probe_scale;
         self.queue_probe(target, ProbeKind::PeriodicAlr, desired, now);
         true
     }
@@ -592,14 +592,19 @@ impl ProbeControl {
             .with_duration(self.config.min_probe_duration)
             .with_min_probe_delta(self.config.min_probe_delta);
 
-        // Threshold for further exponential probing (probe_bitrate * 0.7).
-        let probe_further = bitrate * self.config.further_probe_threshold;
+        // Matches libwebrtc `ProbeController::RequestProbe` (`probe_controller.cc:414`),
+        // which calls `InitiateProbing(..., probe_further = false)` for large-drop recovery.
+        let probe_further_threshold = if kind == ProbeKind::LargeDrop {
+            Bitrate::INFINITY
+        } else {
+            bitrate * self.config.further_probe_threshold
+        };
 
         self.pending.push_back(config);
         self.last_probe = Some(LastProbe {
             when: now,
             kind,
-            further: probe_further,
+            further: probe_further_threshold,
             was_estimate: self.last_estimate,
         });
     }
@@ -1162,6 +1167,55 @@ mod test {
             probe.is_some(),
             "Should continue periodic probing in ALR even when estimate >= max_bitrate"
         );
+    }
+
+    #[test]
+    fn periodic_alr_probing_scales_from_estimate() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+
+        pc.set_desired_bitrate(Bitrate::mbps(5));
+        pc.set_estimated_bitrate(Bitrate::kbps(500), BandwidthLimitedCause::DelayBasedLimited);
+
+        // Drain initial probes
+        while pc.handle_timeout(now).is_some() {}
+        assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
+
+        // Enter ALR at 500 kbps with 5 Mbps desired: periodic probe must step at 2x estimate (1 Mbps),
+        // not 2x desired (10 Mbps).
+        pc.set_alr_start_time(now + Duration::from_secs(2));
+        let probe = pc
+            .handle_timeout(now + Duration::from_secs(7))
+            .expect("periodic ALR probe should fire when in ALR");
+        assert!(probe.is_alr_probe());
+        assert_eq!(probe.target_bitrate(), Bitrate::mbps(1));
+    }
+
+    #[test]
+    fn large_drop_probe_does_not_chain_exponential_probing() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+
+        pc.set_desired_bitrate(Bitrate::mbps(5));
+        pc.set_estimated_bitrate(Bitrate::mbps(5), BandwidthLimitedCause::DelayBasedLimited);
+
+        while pc.handle_timeout(now).is_some() {}
+        assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
+
+        pc.set_alr_start_time(now + Duration::from_secs(2));
+        pc.set_estimated_bitrate(Bitrate::mbps(2), BandwidthLimitedCause::DelayBasedLimited);
+
+        let drop_probe = pc
+            .handle_timeout(now + Duration::from_secs(3))
+            .expect("large drop should schedule a recovery probe");
+        assert_eq!(drop_probe.target_bitrate(), Bitrate::kbps(4250));
+
+        // Even when the recovery probe succeeds above 0.7 * 4.25 Mbps, it must not
+        // immediately chain an exponential follow-up probe (`probe_further = false`).
+        pc.set_estimated_bitrate(Bitrate::mbps(4), BandwidthLimitedCause::DelayBasedLimited);
+        assert!(pc.handle_timeout(now + Duration::from_secs(4)).is_none());
     }
 
     #[test]

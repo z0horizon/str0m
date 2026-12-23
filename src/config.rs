@@ -557,9 +557,8 @@ impl RtcConfig {
     /// [`Event::EgressBitrateEstimate`][crate::Event::EgressBitrateEstimate] is the mean of the
     /// estimates in the last 3 seconds.
     ///
-    /// Turned off, it is the latest estimate, reported once it moves more than 5 % from the one
-    /// reported before, or once it has held for 3 seconds. That suits an application with its
-    /// own hysteresis, such as an SFU choosing layers.
+    /// Turned off, every estimate change is reported immediately without averaging or tolerance
+    /// holdback. That suits an application with its own hysteresis, such as an SFU choosing layers.
     ///
     /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. Defaults to true.
     pub fn set_bwe_smoothing(mut self, enabled: bool) -> Self {

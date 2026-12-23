@@ -2,9 +2,11 @@ use crate::rtp_::Bitrate;
 
 const PACING_FACTOR: f64 = 1.1;
 
-/// Automatic padding target when media is active. This maintains NAT bindings, RTX state,
-/// and allows ALR periodic probes to discover higher bandwidth.
-const PADDING_TARGET: Bitrate = Bitrate::bps(50_000);
+/// Default padding target when neither the caller (`set_bitrate`) nor loss recovery requests
+/// padding. Matches libwebrtc `GoogCcNetworkController::GetPacingRates` (`padding_rate = 0`
+/// unless `max_padding_rate_` or `kIncreaseUsingPadding` is active), avoiding constant blank
+/// padding overhead and false delay-overuse steps on low-fps streams like static screen shares.
+const PADDING_TARGET: Bitrate = Bitrate::ZERO;
 
 pub(crate) struct PacingResult {
     /// The bitrate at which the pacer may emit padding **when there is no media queued**.
@@ -62,13 +64,13 @@ mod test {
     use super::*;
 
     #[test]
-    fn padding_enabled_with_active_media() {
+    fn no_automatic_padding_without_minimum() {
         let c = PacerControl::new();
         let estimate = Bitrate::kbps(1_000);
 
         let r = c.calculate(true, estimate, false, Bitrate::ZERO);
 
-        assert_eq!(r.padding_rate, PADDING_TARGET);
+        assert_eq!(r.padding_rate, Bitrate::ZERO);
     }
 
     #[test]
@@ -103,10 +105,10 @@ mod test {
     }
 
     #[test]
-    fn automatic_padding_is_also_capped_by_estimate() {
+    fn minimum_padding_is_also_capped_by_estimate() {
         let c = PacerControl::new();
         for estimate in [Bitrate::ZERO, Bitrate::kbps(20)] {
-            let result = c.calculate(true, estimate, false, Bitrate::ZERO);
+            let result = c.calculate(true, estimate, false, Bitrate::kbps(50));
             assert_eq!(result.padding_rate, estimate);
         }
     }

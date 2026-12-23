@@ -244,7 +244,10 @@ impl LossController {
             self.newtons_method_update(candidate);
 
             let candidate_objective = self.get_objective(candidate);
-            if candidate_objective > objective_max {
+            if candidate_objective > objective_max
+                || (candidate_objective == objective_max
+                    && candidate.loss_limited_bandwidth > best_candidate.loss_limited_bandwidth)
+            {
                 objective_max = candidate_objective;
                 best_candidate = *candidate;
             }
@@ -523,7 +526,12 @@ impl LossController {
 
         let candidate_bandwidth_upper_bound = self.get_candidate_bandwidth_upper_bound().as_f64();
 
-        if self.config.append_acknowledged_rate_candidate && self.acknowledged_bitrate.is_valid() {
+        // Matches libwebrtc `NotUseAckedRateInAlr = true`: do not pull the estimate down
+        // toward an idle ALR sending rate via the acknowledged-bitrate candidate.
+        if self.config.append_acknowledged_rate_candidate
+            && self.acknowledged_bitrate.is_valid()
+            && self.alr_start_time.is_none()
+        {
             bandwidths.push(
                 (self.acknowledged_bitrate * self.config.bandwidth_backoff_lower_bound_factor)
                     .as_f64(),
@@ -670,11 +678,10 @@ impl LossController {
 
             if self.config.use_byte_loss_ratio {
                 objective += temporal_weight
-                    * ((observation.lost_size.as_kb() / 1000.0) * f64::ln(loss_probability)
-                        + ((observation.size - observation.lost_size).as_kb() / 1000.0)
+                    * (observation.lost_size.as_kb() * f64::ln(loss_probability)
+                        + (observation.size - observation.lost_size).as_kb()
                             * f64::ln(1.0 - loss_probability));
-                objective +=
-                    temporal_weight * high_bandwidth_bias * observation.size.as_kb() / 1000.0;
+                objective += temporal_weight * high_bandwidth_bias * observation.size.as_kb();
             } else {
                 objective += temporal_weight
                     * (observation.num_lost_packets as f64 * f64::ln(loss_probability)
@@ -831,26 +838,39 @@ impl LossController {
     /// (libwebrtc `CalculateAverageReportedByteLossRatio`).
     fn average_reported_byte_loss_ratio(&self) -> f64 {
         const MEDIAN_SENDING_RATE_FACTOR: f64 = 2.0;
+        let active = self
+            .observations
+            .iter()
+            .filter(|o| o.is_initialized)
+            .count();
         let (mut total, mut lost) = (0_f64, 0_f64);
-        let (mut min_loss_rate, mut max_loss_rate) = (1_f64, 0_f64);
+        let (mut min_loss_rate, mut max_loss_rate) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_idx, mut max_idx) = (None, None);
         let (mut min_total, mut min_lost, mut max_total, mut max_lost) =
             (0_f64, 0_f64, 0_f64, 0_f64);
         let mut send_rate_of_max_loss = Bitrate::ZERO;
-        for observation in self.observations.iter().filter(|o| o.is_initialized) {
+        for (idx, observation) in self
+            .observations
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.is_initialized)
+        {
             let weight = self.instant_upper_bound_temporal_weight(observation);
             let size = observation.size.as_bytes_f64();
             let lost_size = observation.lost_size.as_bytes_f64();
             total += weight * size;
             lost += weight * lost_size;
             let loss_rate = if size > 0.0 { lost_size / size } else { 0.0 };
-            if self.num_observations > 3 {
+            if active > 3 {
                 if loss_rate > max_loss_rate {
                     max_loss_rate = loss_rate;
+                    max_idx = Some(idx);
                     (max_total, max_lost) = (weight * size, weight * lost_size);
                     send_rate_of_max_loss = observation.sending_rate;
                 }
                 if loss_rate < min_loss_rate {
                     min_loss_rate = loss_rate;
+                    min_idx = Some(idx);
                     (min_total, min_lost) = (weight * size, weight * lost_size);
                 }
             }
@@ -858,8 +878,10 @@ impl LossController {
         if total == 0_f64 {
             return 0.0;
         }
-        if self.median_sending_rate() * MEDIAN_SENDING_RATE_FACTOR <= send_rate_of_max_loss
-            || total == max_total + min_total
+        if active <= 3
+            || min_idx == max_idx
+            || self.median_sending_rate() * MEDIAN_SENDING_RATE_FACTOR <= send_rate_of_max_loss
+            || total <= max_total + min_total
         {
             return lost / total;
         }
@@ -1886,5 +1908,44 @@ mod test {
         lbc.set_acknowledged_bitrate(Bitrate::kbps(959));
         lbc.state = LossControllerState::DelayBased;
         assert_eq!(lbc.padding_rate(), None);
+    }
+
+    #[test]
+    fn average_byte_loss_handles_uniform_loss_and_post_alr_reset() {
+        let mut lbc = LossController::new();
+        lbc.set_acknowledged_bitrate(Bitrate::mbps(1));
+        lbc.set_bandwidth_estimate(Bitrate::mbps(1));
+        let start = Instant::now();
+        let make_batch = |base: Instant, total: usize, lost_count: usize| -> Vec<PacketResult> {
+            (0..total)
+                .map(|i| PacketResult {
+                    local_send_time: base + Duration::from_millis(i as u64 * 12),
+                    size: DataSize::bytes(1000),
+                    lost: i < lost_count,
+                })
+                .collect()
+        };
+        for round in 0..5u64 {
+            let batch = make_batch(start + Duration::from_millis(round * 300), 25, 5);
+            lbc.update_bandwidth_estimate(&batch, Bitrate::mbps(2));
+        }
+        let uniform = lbc.average_reported_byte_loss_ratio();
+        assert!(
+            (uniform - 0.2).abs() < 0.01,
+            "uniform 20% loss must not double-subtract same slot: {uniform}"
+        );
+
+        // ALR transition resets observations while num_observations remains > 3.
+        // First batch seeds last_send_time_most_recent_observation; second finalizes 1 observation.
+        lbc.set_alr_start_time(Some(start + Duration::from_secs(2)));
+        let seed = make_batch(start + Duration::from_secs(2), 25, 10);
+        lbc.update_bandwidth_estimate(&seed, Bitrate::mbps(2));
+        let batch = make_batch(start + Duration::from_millis(2_300), 25, 10);
+        lbc.update_bandwidth_estimate(&batch, Bitrate::mbps(2));
+        let single = lbc.average_reported_byte_loss_ratio();
+        assert!(
+            (single - 0.4).abs() < 0.01,
+            "single post-reset observation must not be trimmed: {single}"
+        );
     }
 }

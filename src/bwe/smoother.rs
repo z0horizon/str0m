@@ -69,12 +69,17 @@ impl EstimateSmoother {
 
         let &(_, latest) = self.estimates.back()?;
 
-        let rate: Bitrate = if smoothing {
-            let total: f64 = self.estimates.iter().map(|b| b.1.as_f64()).sum();
-            (total / self.estimates.len() as f64).into()
-        } else {
-            latest
-        };
+        if !smoothing {
+            self.maybe_emit = false;
+            if self.emitted == Some(latest) {
+                return None;
+            }
+            self.emitted = Some(latest);
+            return Some(latest);
+        }
+
+        let total: f64 = self.estimates.iter().map(|b| b.1.as_f64()).sum();
+        let rate: Bitrate = (total / self.estimates.len() as f64).into();
 
         // This forces emitting if we have the first ever value, or a last
         // where the rest of the window is gone (estimates stop coming).
@@ -138,17 +143,17 @@ mod test {
     }
 
     #[test]
-    fn without_smoothing_holds_back_changes_within_tolerance() {
+    fn without_smoothing_emits_small_changes_at_once() {
         assert_eq!(
-            emitted(false, &[(0, 1000), (100, 1040)]),
-            [Some(Bitrate::kbps(1000)), None]
+            emitted(false, &[(0, 1000), (100, 1010), (200, 1010)]),
+            [Some(Bitrate::kbps(1000)), Some(Bitrate::kbps(1010)), None]
         );
     }
 
     #[test]
-    fn without_smoothing_emits_a_held_back_change_once_it_is_alone_in_the_window() {
+    fn smoothing_holds_back_changes_within_tolerance_until_alone_in_window() {
         assert_eq!(
-            emitted(false, &[(0, 1000), (100, 1040), (3200, 1040)]),
+            emitted(true, &[(0, 1000), (100, 1040), (3200, 1040)]),
             [Some(Bitrate::kbps(1000)), None, Some(Bitrate::kbps(1040))]
         );
     }

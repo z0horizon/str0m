@@ -103,6 +103,7 @@ impl Bwe {
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
         self.bwe.reset(init_bitrate);
+        self.smoother = EstimateSmoother::new();
         self.pending_probe_result = None;
     }
 
@@ -119,15 +120,14 @@ impl Bwe {
     ) {
         let before = self.bwe.last_estimate();
         self.bwe.update(records, now);
-        if !self.bwe.take_probe_applied() {
-            return;
-        }
         let Some(after) = self.bwe.last_estimate() else {
             return;
         };
-        if before.is_none_or(|before| after > before) {
+        if self.bwe.take_probe_applied() && before.is_none_or(|before| after > before) {
             self.pending_probe_result = Some(after);
             self.smoother.reset_to(now, after);
+        } else {
+            self.smoother.record(now, after);
         }
     }
 
@@ -492,6 +492,9 @@ impl SendSideBandwidthEstimator {
     }
 
     pub fn loss_padding_rate(&self) -> Option<Bitrate> {
+        if self.rtt_backoff.target.is_some() {
+            return None;
+        }
         self.loss_controller.padding_rate()
     }
 
@@ -826,5 +829,29 @@ mod test {
             .handle_timeout(later)
             .expect("the requested probe");
         assert_eq!(probe.target_bitrate(), Bitrate::kbps(2_500));
+    }
+
+    #[test]
+    fn reset_clears_smoother_and_unsmoothed_reports_without_waiting_for_timeout() {
+        let now = Instant::now();
+        let mut bwe = Bwe::new(Bitrate::kbps(500));
+        bwe.handle_timeout(now, false);
+        assert_eq!(bwe.poll_estimate(false), Some(Bitrate::kbps(500)));
+
+        // Reset must clear smoother state so the new initial estimate is emitted after reset.
+        bwe.reset(Bitrate::kbps(500));
+        bwe.handle_timeout(now + Duration::from_millis(50), false);
+        assert_eq!(bwe.poll_estimate(false), Some(Bitrate::kbps(500)));
+    }
+
+    #[test]
+    fn loss_padding_rate_is_suppressed_during_rtt_backoff() {
+        let now = Instant::now();
+        let mut bwe = Bwe::new(Bitrate::kbps(1_000));
+        bwe.on_twcc_packet_sent(now);
+        bwe.on_twcc_packet_sent(now + Duration::from_secs(4));
+        bwe.handle_timeout(now + Duration::from_secs(4), false);
+        assert!(bwe.bwe.rtt_backoff.target.is_some());
+        assert_eq!(bwe.loss_padding_rate(), None);
     }
 }
