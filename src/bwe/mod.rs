@@ -69,6 +69,8 @@ pub struct Bwe {
     desired_bitrate: Bitrate,
     minimum_bitrate: Bitrate,
     smoother: EstimateSmoother,
+    /// A probe result that raised the estimate, not yet reported.
+    pending_probe_result: Option<Bitrate>,
 }
 
 impl Bwe {
@@ -79,6 +81,7 @@ impl Bwe {
             desired_bitrate: Bitrate::ZERO,
             minimum_bitrate: Bitrate::ZERO,
             smoother: EstimateSmoother::new(),
+            pending_probe_result: None,
         }
     }
 
@@ -100,6 +103,13 @@ impl Bwe {
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
         self.bwe.reset(init_bitrate);
+        self.pending_probe_result = None;
+    }
+
+    pub fn request_probe(&mut self, target: Bitrate, now: Instant) {
+        // The probe control learns the desired bitrate at the next timeout; a request made right
+        // after raising it must already be capped by the new value.
+        self.bwe.request_probe(target, self.desired_bitrate, now);
     }
 
     pub fn update<'t>(
@@ -107,7 +117,23 @@ impl Bwe {
         records: impl Iterator<Item = &'t crate::rtp_::TwccSendRecord>,
         now: Instant,
     ) {
+        let before = self.bwe.last_estimate();
         self.bwe.update(records, now);
+        if !self.bwe.take_probe_applied() {
+            return;
+        }
+        let Some(after) = self.bwe.last_estimate() else {
+            return;
+        };
+        if before.is_none_or(|before| after > before) {
+            self.pending_probe_result = Some(after);
+            self.smoother.reset_to(now, after);
+        }
+    }
+
+    /// A probe result that raised the estimate since the last call.
+    pub fn poll_probe_result(&mut self) -> Option<Bitrate> {
+        self.pending_probe_result.take()
     }
 
     pub fn poll_estimate(&mut self, smoothing: bool) -> Option<Bitrate> {
@@ -164,6 +190,8 @@ struct SendSideBandwidthEstimator {
     alr_detector: AlrDetector,
     /// The estimate and its cause last handed to the probe control and the ALR detector.
     last_updated_estimate: Option<(Bitrate, BandwidthLimitedCause)>,
+    /// A probe result was applied by `update` since `take_probe_applied`.
+    probe_applied: bool,
 }
 
 #[derive(Default)]
@@ -254,6 +282,7 @@ impl SendSideBandwidthEstimator {
             started_at: None,
             alr_detector,
             last_updated_estimate: None,
+            probe_applied: false,
         }
     }
 
@@ -319,6 +348,9 @@ impl SendSideBandwidthEstimator {
             self.delay_controller
                 .update(&acked_packets, acked_bitrate, probe_result, now);
         let probe_applied = is_probe_result && !self.delay_controller.is_overusing();
+        if probe_applied {
+            self.probe_applied = true;
+        }
 
         let Some(delay_estimate) = maybe_estimate else {
             return;
@@ -511,6 +543,16 @@ impl SendSideBandwidthEstimator {
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
         *self = Self::new(init_bitrate);
+    }
+
+    /// Whether `update` applied a probe result since the last call.
+    pub fn take_probe_applied(&mut self) -> bool {
+        std::mem::take(&mut self.probe_applied)
+    }
+
+    pub fn request_probe(&mut self, target: Bitrate, desired: Bitrate, now: Instant) {
+        self.probe_control.set_desired_bitrate(desired);
+        self.probe_control.request_probe(target, now);
     }
 }
 
@@ -724,5 +766,65 @@ mod test {
         bwe.set_bitrate(Bitrate::ZERO, Bitrate::mbps(1));
         assert_eq!(bwe.minimum_bitrate(), Bitrate::ZERO);
         assert_eq!(bwe.desired_bitrate, Bitrate::mbps(1));
+    }
+
+    #[test]
+    fn a_cause_change_alone_reaches_the_probe_control() {
+        let now = Instant::now();
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::kbps(500));
+        bwe.probe_control.enable(true);
+        bwe.probe_control.set_desired_bitrate(Bitrate::mbps(3));
+
+        bwe.propagate(
+            Bitrate::kbps(500),
+            BandwidthLimitedCause::DelayBasedLimitedDelayIncreased,
+        );
+        bwe.propagate(Bitrate::kbps(500), BandwidthLimitedCause::DelayBasedLimited);
+
+        bwe.request_probe(Bitrate::mbps(1), Bitrate::mbps(3), now);
+        let probe = bwe
+            .probe_control
+            .handle_timeout(now)
+            .expect("the requested probe");
+        assert_eq!(probe.target_bitrate(), Bitrate::mbps(1));
+    }
+
+    #[test]
+    fn low_probe_result_is_floored_at_acked_rate_without_exceeding_last_estimate() {
+        assert_eq!(
+            floor_probe(
+                Bitrate::kbps(1_000),
+                Some(Bitrate::kbps(3_000)),
+                Some(Bitrate::kbps(2_000)),
+            ),
+            Bitrate::kbps(1_700)
+        );
+        assert_eq!(
+            floor_probe(
+                Bitrate::kbps(1_000),
+                Some(Bitrate::kbps(1_200)),
+                Some(Bitrate::kbps(2_000)),
+            ),
+            Bitrate::kbps(1_200)
+        );
+    }
+
+    #[test]
+    fn request_probe_uses_updated_desired_bitrate_immediately() {
+        let now = Instant::now();
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::kbps(700));
+        bwe.probe_control.enable(true);
+        bwe.probe_control.set_desired_bitrate(Bitrate::mbps(1));
+        bwe.probe_control
+            .set_estimated_bitrate(Bitrate::kbps(700), BandwidthLimitedCause::DelayBasedLimited);
+        while bwe.probe_control.handle_timeout(now).is_some() {}
+
+        let later = now + Duration::from_secs(2);
+        bwe.request_probe(Bitrate::kbps(2_500), Bitrate::mbps(3), later);
+        let probe = bwe
+            .probe_control
+            .handle_timeout(later)
+            .expect("the requested probe");
+        assert_eq!(probe.target_bitrate(), Bitrate::kbps(2_500));
     }
 }

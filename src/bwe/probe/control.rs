@@ -200,6 +200,33 @@ impl ProbeControl {
         self.request_immediate();
     }
 
+    /// Queue a probe the application asked for. See [`crate::bwe::Bwe::request_probe`].
+    pub fn request_probe(&mut self, target: Bitrate, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        let Some(desired) = self.desired_bitrate else {
+            return;
+        };
+        let Some(estimate) = self.last_estimate else {
+            return;
+        };
+        if !self.can_probe(estimate) || !self.pending.is_empty() {
+            return;
+        }
+        if let Some(last) = &self.last_probe {
+            let is_same = Some(estimate) == last.was_estimate;
+            if is_same && self.time_since_last_probe(now) < MAX_WAITING_TIME_FOR_PROBING_RESULT {
+                return;
+            }
+        }
+        if target.min(desired * MAX_PROBE_BITRATE_FACTOR) <= estimate {
+            return;
+        }
+        self.queue_probe(target, ProbeKind::Requested, desired, now);
+        self.request_immediate();
+    }
+
     fn request_immediate(&mut self) {
         self.next_timeout = already_happened();
         self.scheduled_exponential = None;
@@ -1178,5 +1205,37 @@ mod test {
             BandwidthLimitedCause::DelayBasedLimited,
         );
         assert!(targets(&mut pc, now + Duration::from_millis(11_500)).contains(&second_drop_probe));
+    }
+
+    #[test]
+    fn requested_probe_respects_gates_caps_and_pacing() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+        pc.set_desired_bitrate(Bitrate::mbps(1));
+        pc.set_estimated_bitrate(Bitrate::kbps(700), BandwidthLimitedCause::DelayBasedLimited);
+        while pc.handle_timeout(now).is_some() {}
+
+        let later = now + Duration::from_secs(4);
+        // Sub-estimate request dropped.
+        pc.request_probe(Bitrate::kbps(600), later);
+        assert!(pc.handle_timeout(later).is_none());
+
+        // Capped at 2x desired (2 Mbps).
+        pc.request_probe(Bitrate::mbps(5), later);
+        let p = pc.handle_timeout(later).expect("requested probe");
+        assert_eq!(p.target_bitrate(), Bitrate::mbps(2));
+
+        // Repeated request at unchanged estimate within 1 s is dropped.
+        pc.request_probe(Bitrate::mbps(2), later + Duration::from_millis(500));
+        assert!(pc.handle_timeout(later + Duration::from_millis(500)).is_none());
+
+        // Dropped while overusing or loss-limited.
+        pc.set_estimated_bitrate(
+            Bitrate::kbps(600),
+            BandwidthLimitedCause::DelayBasedLimitedDelayIncreased,
+        );
+        pc.request_probe(Bitrate::kbps(1200), later + Duration::from_secs(2));
+        assert!(pc.handle_timeout(later + Duration::from_secs(2)).is_none());
     }
 }

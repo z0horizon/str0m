@@ -27,6 +27,16 @@ pub enum BweKind {
         /// This does not guarantee that feedback is arriving.
         can_probe: bool,
     },
+    /// A probe result raised the TWCC estimate.
+    ///
+    /// Emitted at once, unsmoothed, when a probe cluster measures more than the estimate had
+    /// been, and followed by a [`BweKind::Twcc`] with the same estimate: the smoothing starts
+    /// again from this value rather than averaging in the estimate from before the probe. An
+    /// application that only reads `Twcc` sees the same estimate.
+    ProbeResult {
+        /// The estimate the probe result set.
+        estimate: Bitrate,
+    },
     /// REMB (Receiver Estimated Maximum Bitrate)
     Remb {
         /// Bitrate reported by the remote receiver.
@@ -88,6 +98,23 @@ impl<'a> Bwe<'a> {
         m.session.set_bwe_bitrate(minimum, desired);
         // Reconfiguring BWE only re-arms the estimator/pacer timers; any probing
         // padding is produced later from the timeout path, so no event is queued.
+        m.no_events();
+    }
+
+    /// Ask for a probe cluster at `target` (capped at twice the desired bitrate).
+    ///
+    /// For an application that knows it is short of bandwidth for its next quality step and
+    /// does not want to wait for the built-in triggers (ALR every 5 s, or a stagnant estimate
+    /// after 15 s).
+    ///
+    /// **Note:** This only has an effect if BWE has been enabled via
+    /// [`RtcConfig::enable_bwe`][crate::RtcConfig::enable_bwe] and padding can be sent. The
+    /// request is dropped when a built-in probe would not run either, while another probe is
+    /// pending or awaits its result, and when the capped target is not above the estimate.
+    pub fn request_probe(&mut self, target: Bitrate) {
+        let mut m = self.0.mutate();
+        let now = m.last_now;
+        m.session.request_bwe_probe(target, now);
         m.no_events();
     }
 

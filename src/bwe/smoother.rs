@@ -52,6 +52,15 @@ impl EstimateSmoother {
         }
     }
 
+    /// Start the smoothing window fresh from a proven probe estimate so subsequent
+    /// `Twcc` events do not average in pre-probe values.
+    pub fn reset_to(&mut self, now: Instant, estimate: Bitrate) {
+        self.estimates.clear();
+        self.estimates.push_back((now, estimate));
+        self.maybe_emit = true;
+        self.emitted = None;
+    }
+
     /// Poll for an estimate to emit. Returns Some only when there's a new value to emit.
     pub fn poll(&mut self, smoothing: bool) -> Option<Bitrate> {
         if !self.maybe_emit {
