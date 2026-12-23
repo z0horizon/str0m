@@ -791,7 +791,7 @@ pub mod rtp {
     pub mod dependency_descriptor;
     /// Video Layers Allocation RTP Header Extension
     pub mod vla;
-    pub use crate::rtp_::{AbsCaptureTime, Chromaticity, ExtensionValues, HdrMetadata};
+    pub use crate::rtp_::{AbsCaptureTime, Chromaticity, ExtensionValues, HdrMetadata, InlineExtValue};
     pub use crate::rtp_::{Extension, ExtensionMap, ExtensionSerializer};
     pub use crate::rtp_::{UserExtensionValues, VideoColorSpace};
 
@@ -2442,8 +2442,8 @@ mod test {
     #[test]
     fn event_is_reasonably_sized() {
         let n = std::mem::size_of::<Event>();
-        // The inline color-space extension includes optional HDR metadata.
-        assert!(n < 560);
+        // The inline color-space extension and user_inline slot live in ExtensionValues.
+        assert!(n < 600);
     }
 }
 
