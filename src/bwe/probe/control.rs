@@ -72,6 +72,7 @@ pub struct ProbeControl {
     last_probe: Option<LastProbe>,
 
     large_drop: Option<LargeDrop>,
+    last_drop_probe: Option<Instant>,
 
     last_stagnant: Option<Instant>,
 
@@ -113,6 +114,7 @@ impl Default for ProbeControl {
             next_cluster_id: 0.into(),
             last_probe: None,
             large_drop: None,
+            last_drop_probe: None,
             last_stagnant: None,
             pending: VecDeque::new(),
             scheduled_exponential: None,
@@ -140,6 +142,7 @@ impl ProbeControl {
             self.last_estimate_change = None;
             self.last_stagnant = None;
             self.last_probe = None;
+            self.last_drop_probe = None;
             self.prev_estimate = None;
             self.scheduled_exponential = None;
             self.scheduled_periodic_alr = None;
@@ -521,14 +524,19 @@ impl ProbeControl {
             return false;
         }
 
-        // Respect minimum interval between ALR probes.
-        if self.time_since_last_probe(now) < MIN_TIME_BETWEEN_ALR_PROBES {
+        // Spaced from the last drop probe only, as libwebrtc: probes of other kinds would
+        // otherwise hold it back until the ALR context has expired.
+        if self
+            .last_drop_probe
+            .is_some_and(|t| now.saturating_duration_since(t) < MIN_TIME_BETWEEN_ALR_PROBES)
+        {
             return false;
         }
 
         // Probe at 85% of pre-drop bitrate.
         let target = drop.bitrate_before * PROBE_FRACTION_AFTER_DROP;
         self.queue_probe(target, ProbeKind::LargeDrop, desired, now);
+        self.last_drop_probe = Some(now);
 
         self.large_drop = None;
         true
@@ -541,6 +549,12 @@ impl ProbeControl {
 
         // No probe at too small values.
         if bitrate < Bitrate::kbps(5) {
+            return;
+        }
+
+        // A probe below the current estimate would pace outgoing packets below the already
+        // estimated capacity (except LargeDrop, which intentionally probes below pre-drop).
+        if kind != ProbeKind::LargeDrop && self.last_estimate.is_some_and(|est| bitrate <= est) {
             return;
         }
 
@@ -1121,5 +1135,48 @@ mod test {
             probe.is_some(),
             "Should continue periodic probing in ALR even when estimate >= max_bitrate"
         );
+    }
+
+    #[test]
+    fn initial_probe_capped_at_or_below_estimate_is_not_queued() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+
+        pc.set_desired_bitrate(Bitrate::bps(1));
+        pc.set_estimated_bitrate(Bitrate::gbps(10), BandwidthLimitedCause::DelayBasedLimited);
+        assert!(pc.handle_timeout(now).is_none());
+    }
+
+    #[test]
+    fn large_drop_probes_are_five_seconds_apart() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+        pc.set_desired_bitrate(Bitrate::mbps(5));
+        pc.set_estimated_bitrate(Bitrate::mbps(5), BandwidthLimitedCause::DelayBasedLimited);
+        while pc.handle_timeout(now).is_some() {}
+        assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
+        pc.set_alr_start_time(now + Duration::from_secs(2));
+        let targets = |pc: &mut ProbeControl, at| {
+            std::iter::from_fn(|| pc.handle_timeout(at))
+                .map(|p| p.target_bitrate())
+                .collect::<Vec<_>>()
+        };
+        pc.set_estimated_bitrate(Bitrate::mbps(3), BandwidthLimitedCause::DelayBasedLimited);
+        let first_drop_probe = Bitrate::mbps(5) * PROBE_FRACTION_AFTER_DROP;
+        assert!(targets(&mut pc, now + Duration::from_secs(6)).contains(&first_drop_probe));
+
+        pc.set_estimated_bitrate(
+            Bitrate::kbps(1500),
+            BandwidthLimitedCause::DelayBasedLimited,
+        );
+        let second_drop_probe = Bitrate::mbps(3) * PROBE_FRACTION_AFTER_DROP;
+        assert!(!targets(&mut pc, now + Duration::from_secs(8)).contains(&second_drop_probe));
+        pc.set_estimated_bitrate(
+            Bitrate::kbps(1600),
+            BandwidthLimitedCause::DelayBasedLimited,
+        );
+        assert!(targets(&mut pc, now + Duration::from_millis(11_500)).contains(&second_drop_probe));
     }
 }

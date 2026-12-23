@@ -50,6 +50,19 @@ pub use probe::ProbeClusterConfig;
 pub(crate) use probe::ProbeClusterConfig;
 
 const STARTUP_PHASE: Duration = Duration::from_secs(2);
+const PROBE_DROP_THROUGHPUT_FRACTION: f64 = 0.85;
+
+/// A probe result below the acked rate is floored slightly under it, so a probe that lost a few
+/// packets drains the queue without cutting below what the link just delivered.
+/// As libwebrtc's `goog_cc_network_control.cc` (`kProbeDropThroughputFraction`), the floor never
+/// lifts the result above the last delay-based estimate.
+fn floor_probe(probe: Bitrate, last_estimate: Option<Bitrate>, acked: Option<Bitrate>) -> Bitrate {
+    let Some(acked) = acked else {
+        return probe;
+    };
+    let floor = acked * PROBE_DROP_THROUGHPUT_FRACTION;
+    probe.max(last_estimate.map_or(floor, |last| last.min(floor)))
+}
 
 pub struct Bwe {
     bwe: SendSideBandwidthEstimator,
@@ -149,7 +162,8 @@ struct SendSideBandwidthEstimator {
     // First nonempty transport feedback; starts loss estimation and enables ALR probing.
     started_at: Option<Instant>,
     alr_detector: AlrDetector,
-    last_updated_estimate: Option<Bitrate>,
+    /// The estimate and its cause last handed to the probe control and the ALR detector.
+    last_updated_estimate: Option<(Bitrate, BandwidthLimitedCause)>,
 }
 
 #[derive(Default)]
@@ -257,6 +271,8 @@ impl SendSideBandwidthEstimator {
     /// This is typically called from the session's packet sending logic.
     pub fn on_media_sent(&mut self, bytes: DataSize, now: Instant) {
         self.alr_detector.on_bytes_sent(bytes, now);
+        self.delay_controller
+            .set_in_alr(self.alr_detector.alr_start_time().is_some(), now);
     }
 
     /// Record a packet from a TWCC report.
@@ -293,7 +309,8 @@ impl SendSideBandwidthEstimator {
         let acked_bitrate = self.acked_bitrate_estimator.current_estimate();
 
         // Use the latest probe result from this update, if any
-        let probe_result = latest_probe_result;
+        let probe_result = latest_probe_result
+            .map(|p| floor_probe(p, self.delay_controller.last_estimate(), acked_bitrate));
 
         let is_probe_result = probe_result.is_some();
 
@@ -301,13 +318,14 @@ impl SendSideBandwidthEstimator {
         let maybe_estimate =
             self.delay_controller
                 .update(&acked_packets, acked_bitrate, probe_result, now);
+        let probe_applied = is_probe_result && !self.delay_controller.is_overusing();
 
         let Some(delay_estimate) = maybe_estimate else {
             return;
         };
 
         // Apply the new delay limit (or probe target) before the RTT decrease.
-        let current_target = if is_probe_result {
+        let current_target = if probe_applied {
             Some(delay_estimate)
         } else {
             current_target.map(|rate| rate.min(delay_estimate))
@@ -328,8 +346,8 @@ impl SendSideBandwidthEstimator {
             return;
         }
 
-        // When probe succeeds, set bandwidth directly
-        if is_probe_result {
+        // When probe succeeds (and was not ignored due to overuse), set bandwidth directly
+        if probe_applied {
             self.loss_controller.set_bandwidth_estimate(delay_estimate);
         }
 
@@ -377,8 +395,10 @@ impl SendSideBandwidthEstimator {
             self.alr_detector.handle_timeout(now);
         }
 
-        // Get ALR state and forward to both probe control and loss controller
+        // Get ALR state and forward to delay, probe, and loss controllers
         let alr_start_time = self.alr_detector.alr_start_time();
+        self.delay_controller
+            .set_in_alr(alr_start_time.is_some(), now);
         // ALR probing requires feedback for at least one sent packet.
         if let Some(t) = alr_start_time.filter(|_| self.started_at.is_some()) {
             self.probe_control.set_alr_start_time(t);
@@ -410,18 +430,21 @@ impl SendSideBandwidthEstimator {
         let Some(estimate) = self.last_estimate() else {
             return;
         };
-        // Did it change?
-        if self.last_updated_estimate == Some(estimate) {
+        let cause = self.bandwidth_limited_cause();
+        self.propagate(estimate, cause);
+    }
+
+    fn propagate(&mut self, estimate: Bitrate, cause: BandwidthLimitedCause) {
+        // The cause alone can change while the estimate holds: a stale overuse cause would keep
+        // blocking every probe until the estimate moves again.
+        if self.last_updated_estimate == Some((estimate, cause)) {
             return;
         }
-
-        let cause = self.bandwidth_limited_cause();
 
         self.probe_control.set_estimated_bitrate(estimate, cause);
         self.alr_detector.set_estimated_bitrate(estimate);
 
-        // Don't update until this changes.
-        self.last_updated_estimate = Some(estimate);
+        self.last_updated_estimate = Some((estimate, cause));
     }
 
     fn bandwidth_limited_cause(&self) -> BandwidthLimitedCause {

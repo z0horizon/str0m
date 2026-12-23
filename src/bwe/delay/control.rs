@@ -118,14 +118,11 @@ impl DelayController {
             // We haven't received a TWCC report in a while. The trendline hypothesis can
             // no longer be considered valid. We need another TWCC report before we can update
             // estimates.
-            let next_timeout_in = self
-                .get_smoothed_rtt()
-                .unwrap_or(MAX_TWCC_GAP)
-                .min(UPDATE_INTERVAL);
-
+            //
             // Set this even if we didn't update, otherwise we get stuck in a poll -> handle loop
-            // that starves the run loop.
-            self.next_timeout = now + next_timeout_in;
+            // that starves the run loop. Matches `update_estimate` cadence (`UPDATE_INTERVAL`)
+            // so 0 ms loopback RTTs cannot spin `poll_timeout`.
+            self.next_timeout = now + UPDATE_INTERVAL;
             return;
         }
 
@@ -149,6 +146,11 @@ impl DelayController {
     /// re-excite the system while we're already congested.
     pub fn is_overusing(&self) -> bool {
         self.trendline_estimator.hypothesis() == BandwidthUsage::Overuse
+    }
+
+    /// Forwards current ALR state to the underlying rate controller.
+    pub fn set_in_alr(&mut self, in_alr: bool, now: Instant) {
+        self.rate_control.set_in_alr(in_alr, now);
     }
 
     /// Update smoothed RTT using EWMA (RFC 6298, alpha = 1/8).
@@ -191,12 +193,14 @@ impl DelayController {
         now: Instant,
     ) {
         // WebRTC's logic from delay_based_bwe.cc MaybeUpdateEstimate():
-        // - If we have a probe result, apply it directly and skip delay-based updates
+        // - While overusing, ignore any probe result and apply delay-based rate control
+        // - Otherwise, apply a probe result directly and skip delay-based updates
         // - Otherwise, apply normal delay-based rate control
         //
-        // This prevents probe results from being immediately overridden by delay-based
-        // decreases caused by the probe itself (probes cause temporary queuing delay).
-
+        // Skipping the delay-based update keeps a probe result from being overridden at once by
+        // the queuing delay the probe itself caused. A probe that ends in overuse measured a
+        // queue, not capacity.
+        let probe_bitrate = probe_bitrate.filter(|_| hypothesis != BandwidthUsage::Overuse);
         if let Some(probe_rate) = probe_bitrate {
             // Apply probe result directly, bypassing delay-based updates
             self.rate_control.set_probe_result(probe_rate, now);
@@ -223,7 +227,7 @@ impl DelayController {
         now.duration_since(self.last_twcc_report)
             <= self
                 .get_smoothed_rtt()
-                .map(|rtt| rtt * 2)
+                .map(|rtt| (rtt * 2).max(UPDATE_INTERVAL))
                 .unwrap_or(MAX_TWCC_GAP)
                 .min(UPDATE_INTERVAL * 2)
     }
@@ -254,5 +258,65 @@ mod tests {
         controller.handle_timeout(throughput, deadline);
         assert!(controller.last_estimate().unwrap() > probe.unwrap());
         assert_eq!(controller.poll_timeout(), deadline + UPDATE_INTERVAL);
+    }
+
+    #[test]
+    fn probe_result_is_ignored_while_overusing() {
+        let now = Instant::now();
+        let mut c = DelayController::new(Bitrate::kbps(1000));
+        let observed = Some(Bitrate::kbps(1000));
+
+        c.update_estimate(BandwidthUsage::Normal, observed, None, None, now);
+        let before = c.last_estimate().unwrap();
+        let later = now + Duration::from_millis(300);
+        c.update_estimate(
+            BandwidthUsage::Overuse,
+            observed,
+            Some(Bitrate::kbps(2000)),
+            None,
+            later,
+        );
+
+        assert!(c.last_estimate().unwrap() <= before);
+    }
+
+    #[test]
+    fn probe_result_after_overuse_ends_is_applied() {
+        let now = Instant::now();
+        let mut c = DelayController::new(Bitrate::kbps(1000));
+        let observed = Some(Bitrate::kbps(1000));
+        let probe = Some(Bitrate::kbps(2000));
+
+        c.update_estimate(BandwidthUsage::Overuse, observed, probe, None, now);
+        let later = now + Duration::from_millis(300);
+        c.update_estimate(BandwidthUsage::Normal, observed, probe, None, later);
+
+        assert_eq!(c.last_estimate(), Some(Bitrate::kbps(2000)));
+    }
+
+    #[test]
+    fn expired_hypothesis_advances_timeout_by_update_interval_even_with_zero_rtt() {
+        use crate::rtp_::DataSize;
+
+        let now = Instant::now();
+        let mut c = DelayController::new(Bitrate::kbps(500));
+
+        c.handle_timeout(None, now);
+        assert_eq!(c.poll_timeout(), now + UPDATE_INTERVAL);
+
+        let zero_rtt_pkt = AckedPacket {
+            seq_no: 1u64.into(),
+            size: DataSize::bytes(1200),
+            local_send_time: now,
+            remote_recv_time: now,
+            local_recv_time: now,
+        };
+        c.update(&[zero_rtt_pkt], Some(Bitrate::kbps(500)), None, now);
+        assert_eq!(c.get_smoothed_rtt(), Some(Duration::ZERO));
+
+        let late = now + Duration::from_millis(100);
+        assert!(!c.trendline_hypothesis_valid(late));
+        c.handle_timeout(None, late);
+        assert_eq!(c.poll_timeout(), late + UPDATE_INTERVAL);
     }
 }
