@@ -28,10 +28,12 @@ use crate::util::value_history::ValueHistory;
 use crate::util::{InstantExt, already_happened, not_happening};
 
 use super::RtpPacket;
-use super::register_nack::DEFAULT_RTT;
 use super::rtx_cache::RtxCache;
 use super::send_queue::SendQueue;
 use super::send_stats::StreamTxStats;
+
+/// Added to the RTT for the resend gate (libwebrtc `SetRtt(5 + avg_rtt)`).
+const RESEND_RTT_MARGIN: Duration = Duration::from_millis(5);
 
 /// The smallest size of padding for which we attempt to use a spurious resend. For padding
 /// requests smaller than this we use blank packets instead.
@@ -617,6 +619,7 @@ impl StreamTx {
 
         // Need the header for the receipt and modifications
         // TODO: Can we remove this?
+        let is_sealed_resend = matches!(next.kind, NextPacketKind::Resend(_)) && ssrc_rtx.is_none();
         let header_ref = &mut next.pkt.header;
 
         // <https://webrtc.googlesource.com/src/+/refs/heads/main/modules/rtp_rtcp/source/rtp_sender.cc#537>
@@ -630,7 +633,7 @@ impl StreamTx {
         // back for this SSRC. That feedback indicates the receiver must have
         // received a packet with the SSRC and header extension(s), so the sender
         // then stops attaching the MID and RID.
-        if !remote_acked_ssrc {
+        if !remote_acked_ssrc && !is_sealed_resend {
             header_ref.ext_vals.mid = Some(mid);
             header_ref.ext_vals.rid = rid;
         }
@@ -735,16 +738,26 @@ impl StreamTx {
 
         // These need to match `Extension::is_supported()` so we are sending what we are
         // declaring we support.
+        //
+        // Plain (non-RTX) resends reuse the original `(SSRC, ROC, seq_no)`, so mutating any
+        // header extension would change the AEAD Associated Data under the same AES-GCM IV
+        // (RFC 7714 §8.4). Like libwebrtc's `RtpPacketToSend::Seal()`, preserve the original
+        // extensions and skip assigning a new TWCC sequence number on plain resends.
+        if !is_sealed_resend {
+            // Absolute Send Time might not be enabled for this m-line.
+            if exts.id_of(Extension::AbsoluteSendTime).is_some() {
+                header.ext_vals.abs_send_time = Some(now);
+            }
 
-        // Absolute Send Time might not be enabled for this m-line.
-        if exts.id_of(Extension::AbsoluteSendTime).is_some() {
-            header.ext_vals.abs_send_time = Some(now);
-        }
+            // TWCC might not be enabled for this m-line.
+            if let Some(twcc) = twcc {
+                header.ext_vals.transport_cc = Some(*twcc as u16);
+                *twcc += 1;
+            }
 
-        // TWCC might not be enabled for this m-line.
-        if let Some(twcc) = twcc {
-            header.ext_vals.transport_cc = Some(*twcc as u16);
-            *twcc += 1;
+            if next.kind == NextPacketKind::Regular && ssrc_rtx.is_none() && next.pkt.nackable {
+                next.pkt.header = header.clone();
+            }
         }
 
         // Keep the scratch buffer at full capacity across packets instead of truncating and
@@ -1010,14 +1023,22 @@ impl StreamTx {
             self.seq_no_rtx.inc()
         };
 
+        let is_audio = self.kind.is_some_and(|kind| kind.is_audio());
         let pkt = &mut self.blank_packet;
         pkt.seq_no = seq_no;
         // Unwrap here is correct because self.padding_enabled() above checks the we got the PT set.
         pkt.header.payload_type = self.pt_for_padding.unwrap();
 
-        let len = self
-            .padding
-            .clamp(SRTP_BLOCK_SIZE, MAX_BLANK_PADDING_PAYLOAD_SIZE);
+        // Match libwebrtc `RTPSender::PaddingBytesInPacket`: non-probe video padding
+        // always sends full-size blank packets so low padding rates (e.g. 50 kbps)
+        // don't emit ~160 tiny packets/s of header overhead; the pacer accounts for
+        // the emitted bytes in its padding debt.
+        let len = if !self.ssrc.is_probe() && !is_audio {
+            MAX_BLANK_PADDING_PAYLOAD_SIZE
+        } else {
+            self.padding
+                .clamp(SRTP_BLOCK_SIZE, MAX_BLANK_PADDING_PAYLOAD_SIZE)
+        };
         assert!(len <= 255); // should fit in a byte
 
         let charged_len = if self.ssrc.is_probe() {
@@ -1125,7 +1146,9 @@ impl StreamTx {
         let seq_no = self.rtx_cache.last_cached_seq_no()?;
         let iter = entries.flat_map(|n| n.into_iter(seq_no));
 
-        let window = self.stats.rtt().unwrap_or(DEFAULT_RTT);
+        // Matches libwebrtc `RTPSender::OnReceivedNack`: `SetRtt(5ms + avg_rtt)`,
+        // enforcing at least `RESEND_RTT_MARGIN` even before the first receiver report.
+        let gate = self.stats.rtt().unwrap_or(Duration::ZERO) + RESEND_RTT_MARGIN;
 
         // Schedule all resends. They will be handled on next poll_packet
         for seq_no in iter {
@@ -1137,8 +1160,10 @@ impl StreamTx {
                 // Packet was not available in RTX cache, it has probably expired.
                 continue;
             };
-            let resent_within_rtt = |at| now.saturating_duration_since(at) < window;
-            if cached.last_resend.is_some_and(resent_within_rtt) {
+            if cached
+                .last_resend
+                .is_some_and(|at| now.saturating_duration_since(at) < gate)
+            {
                 continue;
             }
 
@@ -1682,7 +1707,7 @@ mod test {
                 );
                 assert!(stream.stats.rtt().is_some());
             }
-            let rtt = stream.stats.rtt().unwrap_or(DEFAULT_RTT);
+            let window = stream.stats.rtt().unwrap_or(Duration::ZERO) + RESEND_RTT_MARGIN;
             let mut buf = vec![];
             for i in 0..10_u64 {
                 let write = RtpWrite::new(pt, i.into(), 0, start, vec![0_u8; 1000]).nackable(true);
@@ -1704,19 +1729,20 @@ mod test {
 
             let sent = start + Duration::from_millis(500);
             assert!(stream.poll_packet_resend(sent).is_some());
-            nack(stream, sent + rtt / 2);
+
+            nack(stream, sent + window / 2);
             assert!(
                 stream.resends.is_empty(),
                 "already resent within a round trip"
             );
 
-            // After a round trip without the packet, the receiver may really need it again.
-            nack(stream, sent + rtt - Duration::from_nanos(1));
+            // After a round trip plus margin without the packet, the receiver may need it again.
+            nack(stream, sent + window - Duration::from_nanos(1));
             assert!(stream.resends.is_empty());
-            nack(stream, sent + rtt);
+            nack(stream, sent + window);
             assert_eq!(stream.resends.len(), 1, "resent again after a round trip");
-            assert!(stream.poll_packet_resend(sent + rtt).is_some());
-            nack(stream, sent + rtt + Duration::from_millis(1));
+            assert!(stream.poll_packet_resend(sent + window).is_some());
+            nack(stream, sent + window + Duration::from_millis(1));
             assert!(
                 stream.resends.is_empty(),
                 "each resend restarts the RTT wait"
@@ -1725,7 +1751,7 @@ mod test {
             // An overlapping entry must queue another packet once without requeueing 3.
             stream.handle_nack(
                 [NackEntry { pid: 3, blp: 1 }, NackEntry { pid: 4, blp: 0 }].into_iter(),
-                sent + rtt + Duration::from_millis(1),
+                sent + window + Duration::from_millis(1),
             );
             assert_eq!(stream.resends.len(), 1);
             assert_eq!(stream.resends[0].seq_no, 4.into());
@@ -2124,22 +2150,32 @@ mod test {
             RtpWrite::new(opus, 10.into(), 9600, now, Arc::clone(&payload)).nackable(true),
         );
         stream.send_queue.handle_timeout(now);
+        let mut twcc = 7u64;
         let mut buf = vec![];
-        stream
-            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+        let first = stream
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
             .expect("initial packet emitted");
+        let first_wire = buf[..first.header.header_len + first.payload_size].to_vec();
+        assert_eq!(twcc, 8);
 
-        stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), now);
+        let later = now + Duration::from_millis(50);
+        stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), later);
         let receipt = stream
-            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .poll_packet(later, &exts, Some(&mut twcc), codecs.params(), &mut buf)
             .expect("resend packet emitted");
+        let resend_wire = &buf[..receipt.header.header_len + receipt.payload_size];
         assert_eq!(receipt.header.ssrc, 42.into());
         assert_eq!(receipt.header.payload_type, opus);
         assert_eq!(receipt.header.sequence_number, 10);
         assert_eq!(*receipt.seq_no, 10);
         assert_eq!(
-            &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size],
-            &payload[..]
+            twcc, 8,
+            "sealed non-RTX resend must not allocate a new TWCC seq"
+        );
+        assert_eq!(
+            resend_wire,
+            first_wire.as_slice(),
+            "sealed non-RTX resend must emit identical RTP wire bytes (RFC 7714 §8.4)"
         );
     }
 

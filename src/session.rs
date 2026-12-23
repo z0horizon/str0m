@@ -1342,7 +1342,8 @@ impl Session {
         let out = self.recycled.pop().unwrap_or_default();
         let protected = srtp_tx.protect_rtp(packet, &header, *seq_no, out);
 
-        if twcc_enabled {
+        let twcc_assigned = twcc_enabled && self.twcc != twcc_seq;
+        if twcc_assigned {
             let packet_id = if let Some(cluster) = cluster_id {
                 TwccPacketId::with_cluster(twcc_seq, cluster)
             } else {
@@ -1354,7 +1355,7 @@ impl Session {
 
         // Update BWE subsystem
         if let Some(bwe) = self.bwe.as_mut() {
-            if twcc_enabled {
+            if twcc_assigned {
                 bwe.on_twcc_packet_sent(now);
             }
             bwe.on_media_sent(payload_size.into(), is_padding, now);
