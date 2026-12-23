@@ -338,7 +338,8 @@ impl<'a> SdpApi<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if `mid` is already allocated on the session or in this change set.
+    /// Panics if `mid` is empty, contains non-token SDP characters, equals the internal probe
+    /// MID, or is already allocated on the session or in this change set.
     pub fn add_media_with_mid(
         &mut self,
         mid: Mid,
@@ -2821,7 +2822,7 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "already in use")]
+    #[should_panic(expected = "invalid or already in use")]
     fn add_media_with_mid_rejects_duplicate_mid_in_same_offer() {
         crate::init_crypto_default();
         let now = Instant::now();
@@ -2830,5 +2831,74 @@ mod test {
         let mut changes = rtc.sdp_api();
         changes.add_media_with_mid(mid, MediaKind::Video, Direction::SendOnly, None, None, None);
         changes.add_media_with_mid(mid, MediaKind::Audio, Direction::SendOnly, None, None, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or already in use")]
+    fn add_media_with_mid_rejects_empty_mid() {
+        crate::init_crypto_default();
+        let mut rtc = Rtc::new(Instant::now());
+        rtc.sdp_api().add_media_with_mid(
+            Mid::from(""),
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or already in use")]
+    fn add_media_with_mid_rejects_non_token_mid() {
+        crate::init_crypto_default();
+        let mut rtc = Rtc::new(Instant::now());
+        rtc.sdp_api().add_media_with_mid(
+            Mid::from_array(*b"bad mid         "),
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or already in use")]
+    fn add_media_with_mid_rejects_probe_mid() {
+        crate::init_crypto_default();
+        let mut rtc = Rtc::new(Instant::now());
+        rtc.sdp_api().add_media_with_mid(
+            crate::media::MID_PROBE,
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or already in use")]
+    fn add_media_with_mid_rejects_committed_session_mid() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut offerer = Rtc::new(now);
+        let mut answerer = Rtc::new(now);
+        let mid = Mid::from("m0001");
+        let mut changes = offerer.sdp_api();
+        changes.add_media_with_mid(mid, MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, pending) = changes.apply().unwrap();
+        let answer = answerer.sdp_api().accept_offer(offer).unwrap();
+        offerer.sdp_api().accept_answer(pending, answer).unwrap();
+
+        offerer.sdp_api().add_media_with_mid(
+            mid,
+            MediaKind::Audio,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
     }
 }

@@ -842,15 +842,91 @@ mod test {
         bwe.reset(Bitrate::kbps(500));
         bwe.handle_timeout(now + Duration::from_millis(50), false);
         assert_eq!(bwe.poll_estimate(false), Some(Bitrate::kbps(500)));
+
+        // Feed real TWCC updates with growing queuing delay so DelayController detects overuse
+        // and cuts the estimate during `Bwe::update`; unsmoothed polling must emit it immediately
+        // without waiting for `handle_timeout`.
+        let mut seq = 1u64;
+        for batch in 0..4u64 {
+            let base = now + Duration::from_millis(60 + batch * 150);
+            let mut records = Vec::new();
+            for i in 0..10u64 {
+                let idx = batch * 10 + i;
+                let send_t = base + Duration::from_millis(i * 15);
+                let recv_t = send_t + Duration::from_millis(20 + idx * 10);
+                records.push(TwccSendRecord::test_new(
+                    TwccPacketId::new(seq),
+                    send_t,
+                    1200,
+                    recv_t,
+                    Some(recv_t),
+                ));
+                seq += 1;
+            }
+            bwe.update(records.iter(), base + Duration::from_millis(200));
+        }
+        let updated = bwe
+            .poll_estimate(false)
+            .expect("Bwe::update must record changed estimate immediately for unsmoothed polling");
+        assert!(updated < Bitrate::kbps(500), "got {updated}");
     }
 
     #[test]
     fn loss_padding_rate_is_suppressed_during_rtt_backoff() {
         let now = Instant::now();
-        let mut bwe = Bwe::new(Bitrate::kbps(1_000));
-        bwe.on_twcc_packet_sent(now);
-        bwe.on_twcc_packet_sent(now + Duration::from_secs(4));
-        bwe.handle_timeout(now + Duration::from_secs(4), false);
+        let mut bwe = Bwe::new(Bitrate::kbps(2_000));
+        bwe.handle_timeout(now, false);
+
+        // First establish a healthy acked bitrate and push LossController into a loss-limited
+        // state (~25% loss at ~800 kbps), then drop acked throughput below `estimate / 1.5` so
+        // `loss_padding_rate()` is genuinely active before RTT backoff engages.
+        let mut seq = 1u64;
+        for batch in 0..6u64 {
+            let base = now + Duration::from_millis(batch * 300);
+            let mut records = Vec::new();
+            for i in 0..20u64 {
+                let send_t = base + Duration::from_millis(i * 10);
+                let recv_t = send_t + Duration::from_millis(20);
+                let remote = (i % 4 != 0).then_some(recv_t);
+                records.push(TwccSendRecord::test_new(
+                    TwccPacketId::new(seq),
+                    send_t,
+                    1_200,
+                    recv_t,
+                    remote,
+                ));
+                seq += 1;
+            }
+            bwe.update(records.iter(), base + Duration::from_millis(220));
+        }
+        // Drop acked rate well below `bandwidth_estimate / rampup_factor` while staying
+        // loss-limited so `LossController::padding_rate()` returns `Some(...)`.
+        for batch in 0..4u64 {
+            let base = now + Duration::from_millis(2_000 + batch * 120);
+            let mut records = Vec::new();
+            for i in 0..6u64 {
+                let send_t = base + Duration::from_millis(i * 20);
+                let recv_t = send_t + Duration::from_millis(20);
+                records.push(TwccSendRecord::test_new(
+                    TwccPacketId::new(seq),
+                    send_t,
+                    100,
+                    recv_t,
+                    Some(recv_t),
+                ));
+                seq += 1;
+            }
+            bwe.update(records.iter(), base + Duration::from_millis(120));
+        }
+        assert!(
+            bwe.loss_padding_rate().is_some(),
+            "precondition: loss padding must be active before RTT backoff"
+        );
+
+        let silent_start = now + Duration::from_secs(3);
+        bwe.on_twcc_packet_sent(silent_start);
+        bwe.on_twcc_packet_sent(silent_start + Duration::from_secs(4));
+        bwe.handle_timeout(silent_start + Duration::from_secs(4), false);
         assert!(bwe.bwe.rtt_backoff.target.is_some());
         assert_eq!(bwe.loss_padding_rate(), None);
     }

@@ -39,7 +39,6 @@ impl PacerControl {
             Bitrate::ZERO
         } else if has_active_media {
             // Sustain the requested minimum without exceeding estimated capacity.
-            // Keep the automatic target for NAT bindings and RTX state.
             PADDING_TARGET.max(minimum).min(estimate)
         } else {
             // No padding when no media is being sent
