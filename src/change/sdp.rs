@@ -38,6 +38,18 @@ pub struct SdpApi<'a> {
     changes: Changes,
 }
 
+/// RFC 4566 / RFC 8830 token character (`token-char`).
+fn is_token_char(c: &char) -> bool {
+    let u = *c as u32;
+    u == 0x21
+        || (0x23..=0x27).contains(&u)
+        || (0x2a..=0x2b).contains(&u)
+        || (0x2d..=0x2e).contains(&u)
+        || (0x30..=0x39).contains(&u)
+        || (0x41..=0x5a).contains(&u)
+        || (0x5e..=0x7e).contains(&u)
+}
+
 impl<'a> SdpApi<'a> {
     pub(crate) fn new(rtc: &'a mut Rtc) -> Self {
         SdpApi {
@@ -337,10 +349,12 @@ impl<'a> SdpApi<'a> {
         simulcast: Option<crate::media::Simulcast>,
     ) -> Mid {
         assert!(
-            self.rtc.media(mid).is_none()
-                && self.rtc.session.app().is_none_or(|a| a.mid != mid)
+            !mid.is_empty()
+                && mid.chars().all(|c| is_token_char(&c))
+                && mid != crate::media::MID_PROBE
+                && !self.rtc.session.has_mid(mid)
                 && !self.changes.has_mid(mid),
-            "mid {mid} is already in use"
+            "mid {mid} is invalid or already in use"
         );
         self.add_media_inner(mid, kind, dir, stream_id, track_id, simulcast)
     }
@@ -354,21 +368,6 @@ impl<'a> SdpApi<'a> {
         track_id: Option<String>,
         simulcast: Option<crate::media::Simulcast>,
     ) -> Mid {
-        // https://www.rfc-editor.org/rfc/rfc8830
-        // msid-id = 1*64token-char
-        fn is_token_char(c: &char) -> bool {
-            // token-char = %x21 / %x23-27 / %x2A-2B / %x2D-2E / %x30-39
-            // / %x41-5A / %x5E-7E
-            let u = *c as u32;
-            u == 0x21
-                || (0x23..=0x27).contains(&u)
-                || (0x2a..=0x2b).contains(&u)
-                || (0x2d..=0x2e).contains(&u)
-                || (0x30..=0x39).contains(&u)
-                || (0x41..=0x5a).contains(&u)
-                || (0x5e..=0x7e).contains(&u)
-        }
-
         let stream_id = if let Some(stream_id) = stream_id {
             stream_id.chars().filter(is_token_char).take(64).collect()
         } else {
