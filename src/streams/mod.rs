@@ -26,10 +26,12 @@ pub(crate) mod register;
 pub(crate) mod register_nack;
 mod rtx_cache;
 pub(crate) mod rtx_cache_buf;
+mod rtx_limiter;
 mod send;
 mod send_queue;
 mod send_stats;
 
+pub(crate) use self::rtx_limiter::RetransmissionLimiter;
 pub(crate) use send::{DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP};
 
 pub(crate) struct StreamTimeoutConfig<'a> {
@@ -77,6 +79,10 @@ pub struct RtpPacket {
     /// This is often false for audio, but might also be false for discardable frames when
     /// using temporal encoding as in a VP8 simulcast situation.
     pub(crate) nackable: bool,
+
+    /// Resent ahead of other resends and within the session's whole retransmission budget
+    /// when NACKed (`RtpWrite::essential`), e.g. a keyframe a receiver is waiting for.
+    pub(crate) essential: bool,
 }
 
 /// Event when an encoded stream is considered paused/unpaused.
@@ -113,6 +119,7 @@ impl RtpPacket {
             vp8_patch: None,
             payload_patch: None,
             nackable: false,
+            essential: false,
             last_sender_info: None,
             timestamp: already_happened(),
         }

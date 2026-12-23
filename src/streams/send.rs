@@ -39,7 +39,11 @@ const MIN_SPURIOUS_PADDING_SIZE: usize = 50;
 
 pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
 
-pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
+/// Determines retransmitted bytes ratio value to clear queued resends.
+///
+/// Off by default: the session's retransmission rate limiter bounds retransmissions instead,
+/// as libwebrtc does.
+pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = None;
 
 /// A recently sampled view of an outgoing stream's send queue.
 ///
@@ -198,6 +202,7 @@ pub struct RtpWrite {
     marker: bool,
     ext_vals: ExtensionValues,
     nackable: bool,
+    essential: bool,
     payload: Arc<[u8]>,
     csrc_count: usize,
     csrc: [u32; 15],
@@ -304,6 +309,7 @@ impl RtpWrite {
             marker: false,
             ext_vals: ExtensionValues::default(),
             nackable: false,
+            essential: false,
             payload: payload.into(),
             csrc_count: 0,
             csrc: [0; 15],
@@ -327,6 +333,13 @@ impl RtpWrite {
     /// Set whether this RTP packet should respond to incoming NACKs.
     pub fn nackable(mut self, nackable: bool) -> Self {
         self.nackable = nackable;
+        self
+    }
+
+    /// Mark the packet as essential: if it is NACKed, it is resent before other resends and
+    /// may use the session's whole retransmission budget instead of half of it.
+    pub fn essential(mut self, essential: bool) -> Self {
+        self.essential = essential;
         self
     }
 
@@ -509,6 +522,7 @@ impl StreamTx {
             marker,
             ext_vals,
             nackable,
+            essential,
             payload,
             csrc_count,
             csrc,
@@ -551,6 +565,7 @@ impl StreamTx {
             vp8_patch,
             payload_patch,
             nackable,
+            essential,
             // The overall idea for str0m is to only drive time forward from handle_input. If we
             // used a "now" argument to write_rtp(), we effectively get a second point that also need
             // to move time forward _for all of Rtc_ – that's too complicated.
@@ -656,7 +671,7 @@ impl StreamTx {
                     // since the above loop figuring out param needs to be correct also
                     // for the NextPacketKind::Blank case.
                     set_pt_for_padding = Some(pt_main);
-                } else {
+                } else if ssrc_rtx.is_some() {
                     // If the PT we're sending on doesn't have a corresponding RTX PT,
                     // the packet is de-facto not nackable.
                     //
@@ -687,6 +702,9 @@ impl StreamTx {
                 header.sequence_number = *next.seq_no as u16;
                 header
             }
+            // Without an RTX stream a NACKed packet is resent as itself (RFC 4585), the way
+            // libwebrtc resends audio.
+            NextPacketKind::Resend(_) if ssrc_rtx.is_none() => header_ref.clone(),
             NextPacketKind::Resend(_) | NextPacketKind::Blank(_) => {
                 // * For the Resend case, we will not have accepted/cached the packet unless
                 //   we have a RTX PT (see logic setting next.pkt.nackable above).
@@ -742,7 +760,7 @@ impl StreamTx {
 
         // For resends, the original seq_no is inserted before the payload.
         let mut original_seq_len = 0;
-        if let NextPacketKind::Resend(orig_seq_no) = next.kind {
+        if let (NextPacketKind::Resend(orig_seq_no), Some(_)) = (next.kind, ssrc_rtx) {
             original_seq_len = RtpHeader::write_original_sequence_number(body_out, orig_seq_no);
             body_out = &mut body_out[original_seq_len..];
         }
@@ -916,9 +934,12 @@ impl StreamTx {
             h.push(now, len);
         }
 
-        let seq_no = self.seq_no_rtx.inc();
-
         let orig_seq_no = pkt.seq_no;
+        let seq_no = if self.rtx.is_some() {
+            self.seq_no_rtx.inc()
+        } else {
+            orig_seq_no
+        };
 
         Some(NextPacket {
             kind: NextPacketKind::Resend(orig_seq_no),
@@ -1074,10 +1095,30 @@ impl StreamTx {
         }
     }
 
+    /// A NACK from the session, with the session's retransmission budget.
+    pub(crate) fn handle_nack_limited(
+        &mut self,
+        entries: impl Iterator<Item = NackEntry>,
+        now: Instant,
+        limiter: &mut super::RetransmissionLimiter,
+    ) {
+        self.stats.increase_nacks();
+        self.handle_nack_with_limiter(entries, now, Some(limiter));
+    }
+
     pub(crate) fn handle_nack(
         &mut self,
         entries: impl Iterator<Item = NackEntry>,
         now: Instant,
+    ) -> Option<()> {
+        self.handle_nack_with_limiter(entries, now, None)
+    }
+
+    fn handle_nack_with_limiter(
+        &mut self,
+        entries: impl Iterator<Item = NackEntry>,
+        now: Instant,
+        mut limiter: Option<&mut super::RetransmissionLimiter>,
     ) -> Option<()> {
         // Turning NackEntry into SeqNo we need to know a SeqNo "close by" to lengthen the 16 bit
         // sequence number into the 64 bit we have in SeqNo.
@@ -1101,12 +1142,23 @@ impl StreamTx {
                 continue;
             }
 
+            if let Some(limiter) = limiter.as_deref_mut() {
+                if !limiter.try_use(cached.packet.payload.len(), now, cached.packet.essential) {
+                    continue;
+                }
+            }
+
+            let essential = cached.packet.essential;
             let resend = Resend {
                 seq_no,
                 queued_at: now,
                 payload_size: cached.packet.payload.len(),
             };
-            self.resends.push_back(resend);
+            if essential {
+                self.resends.push_front(resend);
+            } else {
+                self.resends.push_back(resend);
+            }
         }
 
         Some(())
@@ -1360,6 +1412,26 @@ impl StreamTx {
         self.padding = 0;
     }
 
+    /// Forget every packet sent so far for retransmission purposes.
+    ///
+    /// Queued resends are dropped and NACKs for packets sent before this call are ignored.
+    /// Packets written after this call are cached and repaired as usual. Use it when a keyframe
+    /// that replaces everything sent so far has been requested.
+    pub fn discard_resends(&mut self) {
+        self.resends.clear();
+        self.rtx_cache.clear();
+    }
+
+    /// Drop every packet written but not yet sent.
+    ///
+    /// The receiver sees the dropped packets as lost. Use it with [`StreamTx::discard_resends`]
+    /// when a keyframe that replaces them has been requested, so the keyframe does not wait
+    /// behind them in the pacer queue. Packets written after this call are sent as usual.
+    pub fn discard_queued(&mut self) {
+        self.send_queue.clear();
+        self.queue_info = None;
+    }
+
     /// Reset this stream to use a new SSRC and optionally a new RTX SSRC.
     ///
     /// This updates the SSRCs and resets all relevant internal fields.
@@ -1433,6 +1505,11 @@ struct Resends {
 impl Resends {
     fn contains(&self, seq_no: SeqNo) -> bool {
         self.queued.contains_key(&seq_no)
+    }
+
+    fn push_front(&mut self, resend: Resend) {
+        *self.queued.entry(resend.seq_no).or_insert(0) += 1;
+        self.queue.push_front(resend);
     }
 
     fn push_back(&mut self, resend: Resend) {
@@ -1931,5 +2008,200 @@ mod test {
         let clean = poll_all(vec![0_u8; DATAGRAM_MAX_PACKET_SIZE]);
         let dirty = poll_all(vec![0xAA_u8; DATAGRAM_MAX_PACKET_SIZE]);
         assert_eq!(dirty, clean);
+    }
+
+    fn fork_cached_packet(seq_no: u64, now: Instant) -> RtpPacket {
+        RtpPacket {
+            header: RtpHeader::default(),
+            seq_no: seq_no.into(),
+            time: MediaTime::from_90khz(0),
+            payload: vec![0u8; 100].into(),
+            vp8_patch: None,
+            payload_patch: None,
+            timestamp: now,
+            last_sender_info: None,
+            nackable: true,
+            essential: false,
+        }
+    }
+
+    #[test]
+    fn rtp_write_payload_patch_reaches_the_wire() {
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let pt = codecs
+            .params()
+            .iter()
+            .find(|p| p.resend().is_some())
+            .expect("video codec with RTX")
+            .pt();
+        let exts = ExtensionMap::standard();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        let original: Arc<[u8]> = vec![0x88, 0x01, 0x02, 0x03, 0x04].into();
+        let mut patch = PayloadPatch::new();
+        patch.push(1, 0xaa).unwrap();
+        patch.push(2, 0xbb).unwrap();
+        stream.write_rtp(
+            RtpWrite::new(pt, 10.into(), 9000, now, Arc::clone(&original))
+                .nackable(true)
+                .payload_patch(patch),
+        );
+        stream.send_queue.handle_timeout(now);
+        let mut buf = vec![];
+        let receipt = stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .expect("packet emitted");
+        let wire_payload = &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size];
+        assert_eq!(wire_payload, &[0x88, 0xaa, 0xbb, 0x03, 0x04]);
+        assert_eq!(&original[..], &[0x88, 0x01, 0x02, 0x03, 0x04]);
+    }
+
+    #[test]
+    fn resend_carries_the_payload_patch() {
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let pt = codecs
+            .params()
+            .iter()
+            .find(|p| p.resend().is_some())
+            .expect("video codec with RTX")
+            .pt();
+        let exts = ExtensionMap::standard();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        let original: Arc<[u8]> = vec![0x88, 0x01, 0x02, 0x03, 0x04].into();
+        let mut patch = PayloadPatch::new();
+        patch.push(1, 0xaa).unwrap();
+        patch.push(2, 0xbb).unwrap();
+        stream.write_rtp(
+            RtpWrite::new(pt, 10.into(), 9000, now, Arc::clone(&original))
+                .nackable(true)
+                .payload_patch(patch),
+        );
+        stream.send_queue.handle_timeout(now);
+        let mut buf = vec![];
+        stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .expect("initial packet emitted");
+
+        stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), now);
+        let receipt = stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .expect("resend packet emitted");
+        let rtx_body = &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size];
+        assert_eq!(&rtx_body[..2], &10u16.to_be_bytes());
+        assert_eq!(&rtx_body[2..], &[0x88, 0xaa, 0xbb, 0x03, 0x04]);
+    }
+
+    #[test]
+    fn without_rtx_a_nack_resends_the_original_packet() {
+        use crate::format::Codec;
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let opus = codecs
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Opus)
+            .expect("opus")
+            .pt();
+        let exts = ExtensionMap::standard();
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        let payload: Arc<[u8]> = vec![0xf8, 0x01, 0x02].into();
+        stream.write_rtp(
+            RtpWrite::new(opus, 10.into(), 9600, now, Arc::clone(&payload)).nackable(true),
+        );
+        stream.send_queue.handle_timeout(now);
+        let mut buf = vec![];
+        stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .expect("initial packet emitted");
+
+        stream.handle_nack([NackEntry { pid: 10, blp: 0 }].into_iter(), now);
+        let receipt = stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .expect("resend packet emitted");
+        assert_eq!(receipt.header.ssrc, 42.into());
+        assert_eq!(receipt.header.payload_type, opus);
+        assert_eq!(receipt.header.sequence_number, 10);
+        assert_eq!(*receipt.seq_no, 10);
+        assert_eq!(
+            &buf[receipt.header.header_len..receipt.header.header_len + receipt.payload_size],
+            &payload[..]
+        );
+    }
+
+    #[test]
+    fn essential_resend_goes_first_and_past_the_ordinary_budget() {
+        use crate::streams::RetransmissionLimiter;
+        let now = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        for seq in 1..=4 {
+            stream
+                .rtx_cache
+                .cache_sent_packet(fork_cached_packet(seq, now), now);
+        }
+        let mut essential = fork_cached_packet(5, now);
+        essential.essential = true;
+        stream.rtx_cache.cache_sent_packet(essential, now);
+
+        let mut limiter = RetransmissionLimiter::new();
+        limiter.set_max_rate(Some(Bitrate::bps(3_200)));
+        stream.handle_nack_limited([NackEntry { pid: 3, blp: 0b11 }].into_iter(), now, &mut limiter);
+        let order: Vec<u64> = stream.resends.iter().map(|r| *r.seq_no).collect();
+        assert_eq!(order, vec![5, 3]);
+    }
+
+    #[test]
+    fn discard_resends_and_discard_queued_work() {
+        let now = Instant::now();
+        let pt = CodecConfig::new_with_defaults().params()[0].pt();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(44.into()),
+            MidRid(Mid::from("0"), None),
+            false,
+            1200,
+        );
+        for seq in 1..=5 {
+            stream
+                .rtx_cache
+                .cache_sent_packet(fork_cached_packet(seq, now), now);
+        }
+        stream.handle_nack([NackEntry { pid: 3, blp: 0b10 }].into_iter(), now);
+        assert_eq!(stream.resends.len(), 2);
+        stream.discard_resends();
+        assert!(stream.resends.is_empty());
+        assert!(stream.poll_packet_resend(now).is_none());
+
+        for seq in 1..=3 {
+            stream.write_rtp(RtpWrite::new(pt, seq.into(), 0, now, vec![0_u8; 1000]));
+            stream.send_queue.handle_timeout(now);
+        }
+        assert_eq!(stream.queue_state(now).snapshot.packet_count, 3);
+        stream.discard_queued();
+        assert!(stream.send_queue.peek().is_none());
+        assert_eq!(stream.queue_state(now).snapshot.packet_count, 0);
+    }
+
+    #[test]
+    fn no_default_ratio_cap() {
+        assert_eq!(DEFAULT_RTX_RATIO_CAP, None);
     }
 }
