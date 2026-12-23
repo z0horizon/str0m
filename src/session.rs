@@ -1506,7 +1506,9 @@ impl Session {
             return;
         };
         let is_overuse = bwe.is_overusing();
-        let minimum = bwe.minimum_bitrate();
+        let minimum = bwe
+            .minimum_bitrate()
+            .max(bwe.loss_padding_rate().unwrap_or(Bitrate::ZERO));
 
         let has_active_media = self.has_active_outgoing_media();
 

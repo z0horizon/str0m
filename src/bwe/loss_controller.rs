@@ -87,9 +87,6 @@ pub struct LossController {
     /// ALR start time (None if not in ALR)
     alr_start_time: Option<Instant>,
 
-    /// Link capacity estimate from probes during ALR
-    link_capacity_estimate: Option<Bitrate>,
-
     /// Previous ALR state to detect transitions
     was_in_alr: bool,
 }
@@ -147,7 +144,6 @@ impl LossController {
             last_hold_info: HoldInfo::default(),
 
             alr_start_time: None,
-            link_capacity_estimate: None,
             was_in_alr: false,
 
             config,
@@ -199,16 +195,6 @@ impl LossController {
 
         self.alr_start_time = alr_start;
         self.was_in_alr = is_in_alr;
-    }
-
-    /// Set link capacity estimate from successful ALR probes.
-    pub fn set_link_capacity_estimate(&mut self, capacity: Option<Bitrate>) {
-        self.link_capacity_estimate = capacity;
-    }
-
-    /// Check if currently in ALR state
-    fn is_in_alr(&self) -> bool {
-        self.alr_start_time.is_some()
     }
 
     /// Reset all observations.
@@ -299,14 +285,7 @@ impl LossController {
 
             if increase_when_loss_limited && self.acknowledged_bitrate.is_valid() {
                 // Choose rampup factor based on whether we're in HOLD region (WebRTC lines 270-281)
-                let rampup_factor = if self.last_hold_info.rate.is_valid()
-                    && self.acknowledged_bitrate
-                        < self.last_hold_info.rate * self.config.bandwidth_rampup_hold_threshold
-                {
-                    self.config.bandwidth_rampup_upper_bound_factor_in_hold // 1.2
-                } else {
-                    self.config.bandwidth_rampup_upper_bound_factor // 1.5
-                };
+                let rampup_factor = self.rampup_factor();
 
                 best_candidate.loss_limited_bandwidth =
                     self.current_estimate.loss_limited_bandwidth.max(
@@ -434,6 +413,33 @@ impl LossController {
     #[cfg(test)]
     pub fn set_min_bitrate(&mut self, min_bitrate: Bitrate) {
         self.min_bitrate = min_bitrate;
+    }
+
+    /// How far above the acked rate a loss-limited estimate may rise: less while the acked rate
+    /// is still near the rate of the last HOLD.
+    fn rampup_factor(&self) -> f64 {
+        if self.last_hold_info.rate.is_valid()
+            && self.acknowledged_bitrate
+                < self.last_hold_info.rate * self.config.bandwidth_rampup_hold_threshold
+        {
+            self.config.bandwidth_rampup_upper_bound_factor_in_hold
+        } else {
+            self.config.bandwidth_rampup_upper_bound_factor
+        }
+    }
+
+    /// The rate to pad up to when a loss-limited estimate can only rise with the acked rate and
+    /// the acked rate is what holds it: a sender below its estimate, as an SFU sending whole
+    /// layers is, would otherwise keep it there. Just enough for the next rise to clear the
+    /// estimate by 10%, leaving the link headroom rather than filling it.
+    pub fn padding_rate(&self) -> Option<Bitrate> {
+        const CLEARANCE: f64 = 1.1;
+        let factor = self.rampup_factor();
+        let blocked = self.is_bandwidth_limited_due_to_loss()
+            && self.acknowledged_bitrate.is_valid()
+            && self.bandwidth_estimate.is_valid()
+            && self.acknowledged_bitrate * factor < self.bandwidth_estimate;
+        blocked.then(|| self.bandwidth_estimate * (CLEARANCE / factor).min(1.0))
     }
 
     pub fn loss_based_result(&self) -> LossBasedBweResult {
@@ -705,16 +711,6 @@ impl LossController {
     fn get_candidate_bandwidth_upper_bound(&self) -> Bitrate {
         let mut upper_bound = self.max_bitrate;
 
-        // When in ALR and we have a link capacity estimate from probes,
-        // use it as the upper bound. This prevents estimating beyond proven capacity.
-        if self.is_in_alr() {
-            if let Some(capacity) = self.link_capacity_estimate {
-                if capacity.is_valid() {
-                    upper_bound = upper_bound.min(capacity);
-                }
-            }
-        }
-
         if self.is_bandwidth_limited_due_to_loss()
             && self.bandwidth_limit_in_current_window.is_valid()
         {
@@ -730,7 +726,7 @@ impl LossController {
             return upper_bound;
         }
 
-        if self.config.rampup_acceleration_max_factor > Duration::ZERO
+        if self.config.rampup_acceleration_max_factor > 0.0
             && self.last_send_time_most_recent_observation.is_exact()
             && self.last_time_estimate_reduced.is_exact()
         {
@@ -743,7 +739,7 @@ impl LossController {
                 .as_secs_f64()
                 .min(delta.as_secs_f64());
 
-            let rampup_acceleration = self.config.rampup_acceleration_max_factor.as_secs_f64()
+            let rampup_acceleration = self.config.rampup_acceleration_max_factor
                 * time_since_bw_reduced
                 / self.config.rampup_acceleration_maxout_time.as_secs_f64();
 
@@ -773,16 +769,16 @@ impl LossController {
         self.adjust_bias_factor(
             average_reported_loss_ratio,
             self.config.higher_bandwidth_bias_factor,
-        ) * bandwidth.as_f64()
+        ) * (bandwidth.as_f64() / 1000.0)
             + self.adjust_bias_factor(
                 average_reported_loss_ratio,
                 self.config.higher_log_bandwidth_bias_factor,
-            ) * f64::ln(1.0 + bandwidth.as_f64())
+            ) * f64::ln(1.0 + bandwidth.as_f64() / 1000.0)
     }
 
     fn adjust_bias_factor(&self, loss_rate: f64, bias_factor: f64) -> f64 {
         let diff = self.config.threshold_of_high_bandwidth_preference - loss_rate;
-        bias_factor * (diff / self.config.bandwidth_preference_smoothing_factor + diff.abs())
+        bias_factor * diff / (self.config.bandwidth_preference_smoothing_factor + diff.abs())
     }
 
     fn calculate_instant_upper_bound(&self) -> Bitrate {
@@ -813,32 +809,88 @@ impl LossController {
     }
 
     fn average_reported_loss_ratio(&self) -> f64 {
+        if self.config.use_byte_loss_ratio {
+            return self.average_reported_byte_loss_ratio();
+        }
         let mut total = 0_f64;
         let mut lost = 0_f64;
-
-        for observation in self.observations.iter() {
-            if !observation.is_initialized {
-                continue;
-            }
-
-            let index = (self.num_observations - 1) - observation.id;
-
-            let instant_temporal_weight = self.instant_upper_bound_temporal_weights[index as usize];
-
-            if self.config.use_byte_loss_ratio {
-                total += instant_temporal_weight * observation.size.as_bytes_f64();
-                lost += instant_temporal_weight * observation.lost_size.as_bytes_f64();
-            } else {
-                total += instant_temporal_weight * observation.num_packets as f64;
-                lost += instant_temporal_weight * observation.num_lost_packets as f64;
-            }
+        for observation in self.observations.iter().filter(|o| o.is_initialized) {
+            let weight = self.instant_upper_bound_temporal_weight(observation);
+            total += weight * observation.num_packets as f64;
+            lost += weight * observation.num_lost_packets as f64;
         }
-
         if total == 0_f64 {
             return 0.0;
         }
-
         lost / total
+    }
+
+    /// Once there are more than three observations, drop the ones with the highest and lowest
+    /// loss so a single spike (e.g. cellular handover) does not hold the estimate down for the
+    /// whole window, unless the highest-loss observation sent at least twice the median rate
+    /// (libwebrtc `CalculateAverageReportedByteLossRatio`).
+    fn average_reported_byte_loss_ratio(&self) -> f64 {
+        const MEDIAN_SENDING_RATE_FACTOR: f64 = 2.0;
+        let (mut total, mut lost) = (0_f64, 0_f64);
+        let (mut min_loss_rate, mut max_loss_rate) = (1_f64, 0_f64);
+        let (mut min_total, mut min_lost, mut max_total, mut max_lost) =
+            (0_f64, 0_f64, 0_f64, 0_f64);
+        let mut send_rate_of_max_loss = Bitrate::ZERO;
+        for observation in self.observations.iter().filter(|o| o.is_initialized) {
+            let weight = self.instant_upper_bound_temporal_weight(observation);
+            let size = observation.size.as_bytes_f64();
+            let lost_size = observation.lost_size.as_bytes_f64();
+            total += weight * size;
+            lost += weight * lost_size;
+            let loss_rate = if size > 0.0 { lost_size / size } else { 0.0 };
+            if self.num_observations > 3 {
+                if loss_rate > max_loss_rate {
+                    max_loss_rate = loss_rate;
+                    (max_total, max_lost) = (weight * size, weight * lost_size);
+                    send_rate_of_max_loss = observation.sending_rate;
+                }
+                if loss_rate < min_loss_rate {
+                    min_loss_rate = loss_rate;
+                    (min_total, min_lost) = (weight * size, weight * lost_size);
+                }
+            }
+        }
+        if total == 0_f64 {
+            return 0.0;
+        }
+        if self.median_sending_rate() * MEDIAN_SENDING_RATE_FACTOR <= send_rate_of_max_loss
+            || total == max_total + min_total
+        {
+            return lost / total;
+        }
+        (lost - min_lost - max_lost) / (total - max_total - min_total)
+    }
+
+    fn instant_upper_bound_temporal_weight(&self, observation: &Observation) -> f64 {
+        let index = (self.num_observations - 1) - observation.id;
+        self.instant_upper_bound_temporal_weights[index as usize]
+    }
+
+    fn median_sending_rate(&self) -> Bitrate {
+        let mut rates: Vec<f64> = self
+            .observations
+            .iter()
+            .filter(|o| {
+                o.is_initialized && o.sending_rate.is_valid() && o.sending_rate > Bitrate::ZERO
+            })
+            .map(|o| o.sending_rate.as_f64())
+            .collect();
+        if rates.is_empty() {
+            return Bitrate::ZERO;
+        }
+        rates.sort_by(f64::total_cmp);
+        let mid = rates.len() / 2;
+        let median = if rates.len() % 2 == 0 {
+            (rates[mid - 1] + rates[mid]) / 2.0
+        } else {
+            rates[mid]
+        };
+        Bitrate::bps(median as u64)
     }
 
     fn get_feasible_inherent_loss(&self, channel_parameters: &ChannelParameters) -> f64 {
@@ -895,7 +947,7 @@ struct Config {
     append_delay_based_estimate_candidate: bool,
     bandwidth_backoff_lower_bound_factor: f64,
     rampup_acceleration_maxout_time: Duration,
-    rampup_acceleration_max_factor: Duration,
+    rampup_acceleration_max_factor: f64,
     higher_bandwidth_bias_factor: f64,
     higher_log_bandwidth_bias_factor: f64,
     threshold_of_high_bandwidth_preference: f64,
@@ -1084,7 +1136,7 @@ impl Default for Config {
             append_delay_based_estimate_candidate: true,
             bandwidth_backoff_lower_bound_factor: 1.0,
             rampup_acceleration_maxout_time: Duration::from_secs(60),
-            rampup_acceleration_max_factor: Duration::from_secs(60),
+            rampup_acceleration_max_factor: 0.0,
             higher_bandwidth_bias_factor: 0.0002,
             higher_log_bandwidth_bias_factor: 0.02,
             threshold_of_high_bandwidth_preference: 0.2,
@@ -1763,5 +1815,70 @@ mod test {
         let u2 = rng.f64();
 
         (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+
+    #[test]
+    fn rampup_acceleration_is_off_by_default() {
+        use super::Timestamp;
+
+        let mut lbc = LossController::new();
+        lbc.set_acknowledged_bitrate(Bitrate::kbps(1_000));
+        lbc.delay_based_estimate = Bitrate::kbps(2_000);
+        let reduced_at = Instant::now();
+        lbc.last_time_estimate_reduced = Timestamp::Exact(reduced_at);
+
+        lbc.last_send_time_most_recent_observation = Timestamp::Exact(reduced_at);
+        let right_after = lbc.get_candidate_bandwidth_upper_bound();
+        lbc.last_send_time_most_recent_observation =
+            Timestamp::Exact(reduced_at + Duration::from_secs(30));
+        let thirty_s_later = lbc.get_candidate_bandwidth_upper_bound();
+
+        assert_eq!(right_after, thirty_s_later);
+    }
+
+    #[test]
+    fn alr_loss_candidates_are_not_capped_by_an_old_probe() {
+        let mut lbc = LossController::new();
+        lbc.set_acknowledged_bitrate(Bitrate::kbps(1_000));
+        lbc.delay_based_estimate = Bitrate::kbps(3_400);
+        lbc.set_alr_start_time(Some(Instant::now()));
+
+        assert!(lbc.get_candidate_bandwidth_upper_bound() > Bitrate::kbps(2_400));
+    }
+
+    #[test]
+    fn one_lossy_observation_is_left_out_of_the_average_loss() {
+        let mut lbc = LossController::new();
+        lbc.set_acknowledged_bitrate(Bitrate::mbps(1));
+        lbc.set_bandwidth_estimate(Bitrate::mbps(1));
+        let mut pkt_builder = PacketBuilder::new(Instant::now()).num_packets(25);
+        for i in 0..7 {
+            pkt_builder = pkt_builder.with_loss(if i == 3 { 1.0 } else { 0.0 });
+            let result = pkt_builder.build_packets();
+            lbc.update_bandwidth_estimate(&result, Bitrate::mbps(2));
+            pkt_builder = pkt_builder.forward_time(Duration::from_millis(250));
+        }
+        let average = lbc.average_reported_loss_ratio();
+        assert!(average < 0.01, "average loss {average}");
+    }
+
+    #[test]
+    fn pads_only_while_the_acked_rate_holds_a_loss_limited_estimate() {
+        let mut lbc = LossController::new();
+        lbc.state = LossControllerState::Decreasing;
+        lbc.bandwidth_estimate = Bitrate::kbps(1_275);
+        lbc.last_hold_info.rate = Bitrate::kbps(1_200);
+        lbc.set_acknowledged_bitrate(Bitrate::kbps(959));
+        assert_eq!(
+            lbc.padding_rate().map(|b| b.as_u64()),
+            Some(1_275_000 * 11 / 12)
+        );
+
+        lbc.set_acknowledged_bitrate(Bitrate::kbps(1_100));
+        assert_eq!(lbc.padding_rate(), None);
+
+        lbc.set_acknowledged_bitrate(Bitrate::kbps(959));
+        lbc.state = LossControllerState::DelayBased;
+        assert_eq!(lbc.padding_rate(), None);
     }
 }
