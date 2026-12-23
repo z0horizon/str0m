@@ -338,8 +338,8 @@ impl<'a> SdpApi<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if `mid` is empty, contains non-token SDP characters, equals the internal probe
-    /// MID, or is already allocated on the session or in this change set.
+    /// Panics if `mid` is empty, is not in canonical SDP round-trip form (`Mid::from(&*mid) == mid`),
+    /// equals the internal probe MID, or is already allocated on the session or in this change set.
     pub fn add_media_with_mid(
         &mut self,
         mid: Mid,
@@ -351,6 +351,7 @@ impl<'a> SdpApi<'a> {
     ) -> Mid {
         assert!(
             !mid.is_empty()
+                && Mid::from(&*mid) == mid
                 && mid.chars().all(|c| is_token_char(&c))
                 && mid != crate::media::MID_PROBE
                 && !self.rtc.session.has_mid(mid)
@@ -2919,6 +2920,36 @@ mod test {
         changes.add_media_with_mid(
             Mid::from_array(*b" m0001          "),
             MediaKind::Audio,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or already in use")]
+    fn add_media_with_mid_rejects_standalone_leading_whitespace_mid() {
+        crate::init_crypto_default();
+        let mut rtc = Rtc::new(Instant::now());
+        rtc.sdp_api().add_media_with_mid(
+            Mid::from_array(*b" m0001          "),
+            MediaKind::Video,
+            Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or already in use")]
+    fn add_media_with_mid_rejects_non_roundtrippable_hyphen_mid() {
+        crate::init_crypto_default();
+        let mut rtc = Rtc::new(Instant::now());
+        rtc.sdp_api().add_media_with_mid(
+            Mid::from_array(*b"m-0             "),
+            MediaKind::Video,
             Direction::SendOnly,
             None,
             None,

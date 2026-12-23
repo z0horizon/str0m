@@ -636,20 +636,19 @@ impl ProbeControl {
         let can_exceed_estimate = desired * MAX_PROBE_BITRATE_FACTOR > estimate;
 
         // Exponential probing: wait for probe result before re-probing at same estimate.
-        // This handles the case where we sent a probe but haven't received updated estimate yet.
+        // Once `due <= now`, `maybe_exponential` already ran past its wait window; fall through
+        // to ALR / stagnant / `not_happening()` rather than waking every second forever.
         if let Some(last) = &self.last_probe {
             if matches!(last.kind, ProbeKind::Initial | ProbeKind::Exponential)
                 && can_exceed_estimate
             {
-                if self.scheduled_exponential.is_none_or(|t| t <= now) {
-                    let due = last.when + MAX_WAITING_TIME_FOR_PROBING_RESULT;
-                    self.scheduled_exponential = Some(if due > now {
-                        due
-                    } else {
-                        now + MAX_WAITING_TIME_FOR_PROBING_RESULT
-                    });
+                let due = last.when + MAX_WAITING_TIME_FOR_PROBING_RESULT;
+                if due > now {
+                    if self.scheduled_exponential.is_none_or(|t| t <= now) {
+                        self.scheduled_exponential = Some(due);
+                    }
+                    return self.scheduled_exponential.unwrap();
                 }
-                return self.scheduled_exponential.unwrap();
             }
         }
         self.scheduled_exponential = None;
@@ -712,7 +711,7 @@ impl ProbeControl {
             self.last_probe.map(|p| p.kind),
             Some(ProbeKind::Initial) | Some(ProbeKind::Exponential)
         );
-        is_initial && self.time_since_last_probe(now) <= MAX_WAITING_TIME_FOR_PROBING_RESULT
+        is_initial && self.time_since_last_probe(now) < MAX_WAITING_TIME_FOR_PROBING_RESULT
     }
 
     fn last_when(&self) -> Option<Instant> {
@@ -1292,25 +1291,52 @@ mod test {
     }
 
     #[test]
-    fn large_drop_skipped_when_estimate_already_near_target() {
+    fn no_periodic_1s_wakeup_after_initial_probing_settles() {
         let mut pc = ProbeControl::new();
         pc.enable(true);
         let now = Instant::now();
 
-        pc.set_desired_bitrate(Bitrate::mbps(5));
-        pc.set_estimated_bitrate(Bitrate::mbps(5), BandwidthLimitedCause::DelayBasedLimited);
+        pc.set_desired_bitrate(Bitrate::mbps(2));
+        pc.set_estimated_bitrate(Bitrate::mbps(2), BandwidthLimitedCause::DelayBasedLimited);
         while pc.handle_timeout(now).is_some() {}
-        assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
 
-        pc.set_alr_start_time(now + Duration::from_secs(2));
-        // Drop to 3 Mbps (< 0.66 * 5 Mbps = 3.3 Mbps) arms large_drop (target 4.25 Mbps),
-        // then estimate recovers to 4.1 Mbps (>= 4.25 * 0.95 = 4.0375 Mbps) before polling.
-        pc.set_estimated_bitrate(Bitrate::mbps(3), BandwidthLimitedCause::DelayBasedLimited);
-        pc.set_estimated_bitrate(
-            Bitrate::kbps(4100),
-            BandwidthLimitedCause::DelayBasedLimited,
-        );
-        assert!(pc.handle_timeout(now + Duration::from_secs(3)).is_none());
+        // Wait window ends at now + 1s; outside ALR with estimate == desired, no timer should
+        // remain armed.
+        let settled = now + Duration::from_secs(2);
+        assert!(pc.handle_timeout(settled).is_none());
+        assert_eq!(pc.poll_timeout(), not_happening());
+    }
+
+    #[test]
+    fn large_drop_skipped_when_estimate_already_near_target() {
+        let arm_large_drop = |recovered: Bitrate| -> Option<ProbeClusterConfig> {
+            let mut pc = ProbeControl::new();
+            pc.enable(true);
+            let now = Instant::now();
+
+            pc.set_desired_bitrate(Bitrate::mbps(5));
+            pc.set_estimated_bitrate(Bitrate::mbps(5), BandwidthLimitedCause::DelayBasedLimited);
+            while pc.handle_timeout(now).is_some() {}
+            assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
+
+            // Arm `large_drop` (5 Mbps -> 3 Mbps, target 4.25 Mbps, min_expected 4.0375 Mbps)
+            // outside ALR so `maybe_large_drop` stores the drop without firing yet.
+            pc.set_estimated_bitrate(Bitrate::mbps(3), BandwidthLimitedCause::DelayBasedLimited);
+            assert!(pc.handle_timeout(now + Duration::from_secs(3)).is_none());
+
+            // Recover to `recovered`, then enter ALR and poll.
+            pc.set_estimated_bitrate(recovered, BandwidthLimitedCause::DelayBasedLimited);
+            pc.set_alr_start_time(now + Duration::from_secs(4));
+            pc.handle_timeout(now + Duration::from_secs(4))
+        };
+
+        // 4.1 Mbps >= 4.25 * 0.95 (4.0375 Mbps): drop probe must be skipped.
+        assert!(arm_large_drop(Bitrate::kbps(4_100)).is_none());
+
+        // Control: 3.8 Mbps < 4.0375 Mbps must still fire the 4.25 Mbps drop probe.
+        let probe = arm_large_drop(Bitrate::kbps(3_800))
+            .expect("drop probe should fire when recovered estimate is still below min_expected");
+        assert_eq!(probe.target_bitrate(), Bitrate::kbps(4_250));
     }
 
     #[test]

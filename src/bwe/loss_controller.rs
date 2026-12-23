@@ -432,8 +432,7 @@ impl LossController {
     /// The rate to pad up to when a loss-limited estimate can only rise with the acked rate and
     /// the acked rate is what holds it: a sender below its estimate, as an SFU sending whole
     /// layers is, would otherwise keep it there. Just enough for the next rise to clear the
-    /// estimate by 10%, leaving the link headroom rather than filling it.
-    /// Padding rate to break an acked-rate ceiling during loss recovery. Matches libwebrtc's
+    /// estimate by 10%, leaving the link headroom rather than filling it. Matches libwebrtc's
     /// `kIncreaseUsingPadding`: active only in `Increasing` (never during `Decreasing` or HOLD).
     pub fn padding_rate(&self) -> Option<Bitrate> {
         const CLEARANCE: f64 = 1.1;

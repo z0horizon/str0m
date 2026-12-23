@@ -208,9 +208,11 @@ impl RateControl {
     /// In ALR the observed rate is the idle application rate, not link capacity, so the proven
     /// floor is kept fresh to bound the overuse that the step out of ALR causes.
     pub fn set_in_alr(&mut self, in_alr: bool, now: Instant) {
+        let entering_alr = in_alr && !self.in_alr;
         if self.episode_floor.is_some_and(|bound| {
             !bound.in_episode
                 && (bound.lifted
+                    || entering_alr
                     || now.saturating_duration_since(bound.probe_at) > PROBE_FLOOR_WINDOW)
         }) {
             self.episode_floor = None;
@@ -818,6 +820,47 @@ mod test {
             assert!(
                 rate_controller.estimated_bitrate().as_u64() >= 2_000_000,
                 "ALR exit floor must stay active after an earlier expired probe episode, got {}",
+                rate_controller.estimated_bitrate()
+            );
+        }
+
+        #[test]
+        fn early_alr_entry_after_probe_overuse_preserves_alr_exit_floor() {
+            let now = Instant::now();
+            let mut rate_controller = make_control(500_000);
+            rate_controller.update(Signal::Normal, 2_500_000.into(), None, now);
+            rate_controller.set_probe_result(3_000_000.into(), now + duration_ms(100));
+
+            // Brief post-probe overuse recovers at t=300ms, then ALR starts at t=500ms (< 2 s).
+            rate_controller.update(
+                Signal::Overuse,
+                1_500_000.into(),
+                None,
+                now + duration_ms(200),
+            );
+            rate_controller.update(
+                Signal::Normal,
+                1_500_000.into(),
+                None,
+                now + duration_ms(300),
+            );
+            assert_eq!(rate_controller.estimated_bitrate().as_u64(), 2_550_000);
+
+            for ms in (500..=5_000).step_by(500) {
+                rate_controller.set_in_alr(true, now + duration_ms(ms));
+                rate_controller.update(Signal::Normal, 400_000.into(), None, now + duration_ms(ms));
+            }
+
+            rate_controller.set_in_alr(false, now + duration_ms(5_100));
+            rate_controller.update(
+                Signal::Overuse,
+                400_000.into(),
+                None,
+                now + duration_ms(5_100),
+            );
+            assert!(
+                rate_controller.estimated_bitrate().as_u64() >= 2_000_000,
+                "ALR exit floor must stay active when ALR starts within 2s of probe overuse, got {}",
                 rate_controller.estimated_bitrate()
             );
         }
