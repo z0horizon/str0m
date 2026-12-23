@@ -316,6 +316,44 @@ impl<'a> SdpApi<'a> {
         simulcast: Option<crate::media::Simulcast>,
     ) -> Mid {
         let mid = self.new_mid();
+        self.add_media_inner(mid, kind, dir, stream_id, track_id, simulcast)
+    }
+
+    /// Add audio or video media using a caller-supplied [`Mid`].
+    ///
+    /// Useful when an application stages multiple media additions outside str0m and applies them
+    /// in a single offer while preserving the MIDs already handed to callers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mid` is already allocated on the session or in this change set.
+    pub fn add_media_with_mid(
+        &mut self,
+        mid: Mid,
+        kind: MediaKind,
+        dir: Direction,
+        stream_id: Option<String>,
+        track_id: Option<String>,
+        simulcast: Option<crate::media::Simulcast>,
+    ) -> Mid {
+        assert!(
+            self.rtc.media(mid).is_none()
+                && self.rtc.session.app().is_none_or(|a| a.mid != mid)
+                && !self.changes.has_mid(mid),
+            "mid {mid} is already in use"
+        );
+        self.add_media_inner(mid, kind, dir, stream_id, track_id, simulcast)
+    }
+
+    fn add_media_inner(
+        &mut self,
+        mid: Mid,
+        kind: MediaKind,
+        dir: Direction,
+        stream_id: Option<String>,
+        track_id: Option<String>,
+        simulcast: Option<crate::media::Simulcast>,
+    ) -> Mid {
 
         // https://www.rfc-editor.org/rfc/rfc8830
         // msid-id = 1*64token-char
